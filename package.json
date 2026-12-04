@@ -1,0 +1,33 @@
+{
+  "name": "phone-interpreter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A voice AI agent that places phone calls on behalf of people who don't speak the local language. Built on Twilio ConversationRelay.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "tsx watch src/twilio/server.ts",
+    "start": "tsx src/twilio/server.ts",
+    "sim": "tsx src/sim/run.ts",
+    "test": "node --import tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.136.0",
+    "@fastify/formbody": "^8.0.0",
+    "@fastify/websocket": "^11.0.0",
+    "@twilio/voice-sdk": "^2.19.1",
+    "dotenv": "^16.4.0",
+    "fastify": "^5.0.0",
+    "twilio": "^5.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}

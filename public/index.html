@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone Interpreter</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1c1b1a; --bg: #faf8f5; --muted: #6b6762; --accent: #1f6f5c; --danger: #b3392f; --line: #e2ddd6; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f1eee9; --bg: #171615; --muted: #a39e97; --accent: #58b79f; --danger: #e0766c; --line: #33302d; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", "Noto Sans TC", sans-serif; }
+  main { width: min(34rem, 100% - 2.5rem); padding: 2.5rem 0; }
+  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .6rem; letter-spacing: -.01em; }
+  p { margin: 0 0 1rem; }
+  .muted { color: var(--muted); font-size: .93rem; }
+  button { font: inherit; font-weight: 600; padding: .85rem 1.6rem; border-radius: 999px; border: 0; background: var(--accent); color: var(--bg); cursor: pointer; }
+  button[data-state="live"] { background: var(--danger); }
+  button:disabled { opacity: .55; cursor: default; }
+  button:focus-visible { outline: 3px solid var(--fg); outline-offset: 3px; }
+  #status { min-height: 1.6em; margin: 1rem 0 2rem; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 0 0 1.5rem; }
+  ul { padding-left: 1.2rem; margin: 0 0 1rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>An assistant that makes the call you can't</h1>
+  <p>Tell it what you need in your own language. It phones the business, speaks their language, checks with you when a decision is yours, and tells you what was agreed.</p>
+  <button id="call" type="button">Start talking</button>
+  <p id="status" role="status" aria-live="polite"></p>
+  <hr>
+  <p class="muted">Try: “I'd like a table for four at Moon Rabbit Kitchen this Saturday at seven.”</p>
+  <ul class="muted">
+    <li>This is a demo. The businesses it can phone are fictional.</li>
+    <li>It tells the business it is an AI assistant, and it never pays for anything.</li>
+    <li>Calls are limited to ten minutes. Your browser will ask to use the microphone.</li>
+    <li id="phone" hidden>Prefer a phone? Call <a id="tel"></a>.</li>
+  </ul>
+</main>
+<script src="/voice-sdk.js"></script>
+<script>
+  const button = document.getElementById("call");
+  const status = document.getElementById("status");
+  let call = null;
+
+  const set = (state, label, message) => {
+    button.dataset.state = state;
+    button.textContent = label;
+    button.disabled = state === "busy";
+    status.textContent = message;
+  };
+  const idle = (message = "") => { call = null; set("idle", "Start talking", message); };
+
+  async function start() {
+    set("busy", "Connecting…", "");
+    try {
+      const res = await fetch("/token");
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || "Could not start the call.");
+      const device = new Twilio.Device(body.token);
+      device.on("error", (e) => idle(e.message));
+      call = await device.connect();
+      call.on("accept", () => set("live", "Hang up", "You're connected. Go ahead and speak."));
+      call.on("disconnect", () => { device.destroy(); idle("Call ended."); });
+      call.on("cancel", () => { device.destroy(); idle("Call ended."); });
+      call.on("error", (e) => { device.destroy(); idle(e.message); });
+    } catch (e) {
+      idle(e.name === "NotAllowedError" ? "The microphone is blocked. Allow it for this page and try again." : e.message);
+    }
+  }
+
+  button.addEventListener("click", () => (call ? call.disconnect() : start()));
+
+  fetch("/health").then((r) => r.json()).then((h) => {
+    if (!h.phone) return;
+    const tel = document.getElementById("tel");
+    tel.href = "tel:" + h.phone;
+    tel.textContent = h.phone;
+    document.getElementById("phone").hidden = false;
+  }).catch(() => {});
+</script>
+</body>
+</html>

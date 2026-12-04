@@ -1,0 +1,182 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { InterpreterSession, type TranscriptEntry } from "../src/core/session.ts";
+import type { CallLeg, Dialer, DirectoryEntry, LegHandlers } from "../src/core/leg.ts";
+import type { ChatMessage, Llm } from "../src/core/llm.ts";
+import type { Party } from "../src/core/directives.ts";
+
+class FakeLeg implements CallLeg {
+  handlers!: LegHandlers;
+  heard: string[] = [];
+  langs: string[] = [];
+  digits = "";
+  hungUp = false;
+  private cur = "";
+  constructor(readonly party: Party) {}
+  attach(h: LegHandlers) {
+    this.handlers = h;
+  }
+  say(text: string, lang?: string) {
+    this.cur += text;
+    if (lang) this.langs.push(lang);
+  }
+  endUtterance() {
+    this.heard.push(this.cur);
+    this.cur = "";
+  }
+  sendDigits(d: string) {
+    this.digits += d;
+  }
+  hangup() {
+    this.hungUp = true;
+  }
+}
+
+/** Replies with the next scripted answer and records what it was shown. */
+class ScriptedLlm implements Llm {
+  seen: ChatMessage[][] = [];
+  constructor(private replies: Array<string | ((signal?: AbortSignal) => AsyncIterable<string>)>) {}
+  async *stream(_system: string, messages: ChatMessage[], signal?: AbortSignal) {
+    this.seen.push(messages.map((m) => ({ ...m })));
+    const next = this.replies.shift() ?? "";
+    if (typeof next === "string") yield next;
+    else yield* next(signal);
+  }
+}
+
+const directory: DirectoryEntry[] = [{ id: "clinic", name: "Clinic", description: "", language: "en-US", collect: [], number: "+15550000001" }];
+
+function setup(replies: ConstructorParameters<typeof ScriptedLlm>[0]) {
+  const llm = new ScriptedLlm(replies);
+  const caller = new FakeLeg("caller");
+  const business = new FakeLeg("business");
+  const transcript: TranscriptEntry[] = [];
+  const dialed: string[] = [];
+  let session!: InterpreterSession;
+  const dialer: Dialer = {
+    async dial(entry) {
+      dialed.push(entry.id);
+      session.businessConnected(business);
+    },
+  };
+  let ended = "";
+  session = new InterpreterSession({
+    id: "s1",
+    llm,
+    system: "sys",
+    directory,
+    dialer,
+    onTranscript: (e) => transcript.push(e),
+    onEnded: (r) => (ended = r),
+  });
+  return { llm, caller, business, transcript, dialed, session, ended: () => ended };
+}
+
+test("greets the caller when their call connects", async () => {
+  const t = setup(["@caller Hello. Hola. 你好。\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  assert.deepEqual(t.caller.heard, ["Hello. Hola. 你好。"]);
+});
+
+test("answers the caller in the language they last spoke", async () => {
+  const t = setup(["@caller Hello.\n", "@caller 好的，請問您的大名？\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.handlers.onPrompt("我想預約洗牙", "zh-TW");
+  await t.session.idle();
+  assert.equal(t.caller.langs.at(-1), "zh-TW");
+  assert.match(t.llm.seen[1]!.at(-1)!.content, /\[caller, zh-TW\] 我想預約洗牙/);
+});
+
+test("says it is calling, then dials, and the business hears the agent in English", async () => {
+  const t = setup([
+    "@caller Hi.\n",
+    "@caller 我現在打過去，請不要掛斷。\n@do dial clinic\n",
+    "@business Hello, I'm an AI assistant calling for Mei Lin.\n",
+  ]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.handlers.onPrompt("對，請幫我打", "zh-TW");
+  await t.session.idle();
+  assert.deepEqual(t.dialed, ["clinic"]);
+  t.business.handlers.onPrompt("Paper Crane Clinic, how can I help?", "en-US");
+  await t.session.idle();
+  assert.deepEqual(t.business.heard, ["Hello, I'm an AI assistant calling for Mei Lin."]);
+  assert.equal(t.business.langs.at(-1), "en-US");
+});
+
+test("refuses to dial a place that is not in the directory", async () => {
+  const t = setup(["@do dial somewhere_else\n", "@caller Sorry, I can't call that place.\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  assert.deepEqual(t.dialed, []);
+  assert.match(t.llm.seen[1]!.at(-1)!.content, /no directory entry/);
+});
+
+test("can speak to both lines in one reply", async () => {
+  const t = setup(["@do dial clinic\n", "@business One moment please.\n@caller 只有星期五，可以嗎？\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.business.handlers.onPrompt("We only have Friday.", "en-US");
+  await t.session.idle();
+  assert.deepEqual(t.business.heard, ["One moment please."]);
+  assert.deepEqual(t.caller.heard, ["只有星期五，可以嗎？"]);
+});
+
+test("stops talking when someone speaks, and tells the model it was cut off", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const t = setup([
+    async function* (signal) {
+      yield "@caller This is a long sentence that ";
+      await gate;
+      if (!signal?.aborted) yield "should never be finished.\n";
+    },
+    "@caller Of course.\n",
+  ]);
+  t.session.start(t.caller);
+  await new Promise((r) => setTimeout(r, 5));
+  t.caller.handlers.onInterrupt("This is a long");
+  t.caller.handlers.onPrompt("Wait, stop.", "en-US");
+  release();
+  await t.session.idle();
+  assert.deepEqual(t.caller.heard.at(-1), "Of course.");
+  const shown = t.llm.seen[1]!.at(-1)!.content;
+  assert.match(shown, /cut off/);
+  assert.match(shown, /heard only: "This is a long"/);
+  assert.match(shown, /Wait, stop\./);
+});
+
+test("presses keys for a phone menu and hangs up both lines at the end", async () => {
+  const t = setup(["@do dial clinic\n", "@do digits 2\n", "@do hangup_business\n@caller Goodbye.\n@do end\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.business.handlers.onPrompt("Press 2 for appointments.", "en-US");
+  await t.session.idle();
+  assert.equal(t.business.digits, "2");
+  t.business.handlers.onPrompt("You are booked.", "en-US");
+  await t.session.idle();
+  assert.equal(t.business.hungUp, true);
+  assert.equal(t.caller.hungUp, true);
+  assert.equal(t.session.isEnded, true);
+  assert.equal(t.ended(), "agent ended the call");
+});
+
+test("winds down the business call if the caller hangs up mid-way", async () => {
+  const t = setup(["@do dial clinic\n", "@business Sorry, I have to go. Goodbye.\n@do hangup_business\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.handlers.onClosed("hangup");
+  await t.session.idle();
+  assert.match(t.llm.seen[1]!.at(-1)!.content, /caller has hung up/);
+  assert.equal(t.business.hungUp, true);
+});
+
+test("ends at once if the caller hangs up before any business call", async () => {
+  const t = setup(["@caller Hello.\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.handlers.onClosed("hangup");
+  assert.equal(t.session.isEnded, true);
+});
