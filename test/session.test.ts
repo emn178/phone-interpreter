@@ -11,6 +11,11 @@ class FakeLeg implements CallLeg {
   langs: string[] = [];
   digits = "";
   hungUp = false;
+  /** Set to pretend earlier words are still playing. */
+  pending = 0;
+  pendingMs() {
+    return this.pending;
+  }
   private cur = "";
   constructor(readonly party: Party) {}
   attach(h: LegHandlers) {
@@ -52,6 +57,7 @@ function setup(replies: ConstructorParameters<typeof ScriptedLlm>[0]) {
   const business = new FakeLeg("business");
   const transcript: TranscriptEntry[] = [];
   const dialed: string[] = [];
+  const states: string[] = [];
   let session!: InterpreterSession;
   const dialer: Dialer = {
     async dial(entry) {
@@ -67,9 +73,10 @@ function setup(replies: ConstructorParameters<typeof ScriptedLlm>[0]) {
     directory,
     dialer,
     onTranscript: (e) => transcript.push(e),
+    onStatus: (st) => states.push(st.business ? `${st.state}:${st.business.id}` : st.state),
     onEnded: (r) => (ended = r),
   });
-  return { llm, caller, business, transcript, dialed, session, ended: () => ended };
+  return { llm, caller, business, transcript, dialed, states, session, ended: () => ended };
 }
 
 test("greets the caller when their call connects", async () => {
@@ -143,7 +150,8 @@ test("stops talking when someone speaks, and tells the model it was cut off", as
   await t.session.idle();
   assert.deepEqual(t.caller.heard.at(-1), "Of course.");
   const shown = t.llm.seen[1]!.at(-1)!.content;
-  assert.match(shown, /cut off/);
+  assert.match(shown, /cut short/);
+  assert.match(shown, /Do not say them again/);
   assert.match(shown, /heard only: "This is a long"/);
   assert.match(shown, /Wait, stop\./);
 });
@@ -179,4 +187,63 @@ test("ends at once if the caller hangs up before any business call", async () =>
   await t.session.idle();
   t.caller.handlers.onClosed("hangup");
   assert.equal(t.session.isEnded, true);
+});
+
+test("reports each stage of the business call once, with the language of every line", async () => {
+  const t = setup([
+    "@caller Hi.\n",
+    "@caller Calling now.\n@do dial clinic\n",
+    "@business Hello, a booking please.\n",
+    "@do hangup_business\n@caller All booked.\n@do end\n",
+  ]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.handlers.onPrompt("請幫我打", "zh-TW");
+  await t.session.idle();
+  t.business.handlers.onPrompt("Clinic, hello.", "en-US");
+  await t.session.idle();
+  t.business.handlers.onPrompt("You're booked. Goodbye.", "en-US");
+  await t.session.idle();
+  assert.deepEqual(t.states, ["dialing:clinic", "connected:clinic", "business_ended:clinic", "ended:clinic"]);
+  const spoken = t.transcript.filter((e) => e.who !== "system").map((e) => `${e.who} ${e.lang}`);
+  assert.deepEqual(spoken.slice(1, 5), ["caller zh-TW", "agent->caller zh-TW", "business en-US", "agent->business en-US"]);
+});
+
+test("the business hanging up does not cut off what the agent is telling the caller", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const t = setup([
+    "@caller Hi.\n",
+    "@caller Calling.\n@do dial clinic\n",
+    async function* (signal) {
+      yield "@caller You are booked ";
+      await gate;
+      if (!signal?.aborted) yield "for Friday at nine.\n";
+    },
+    "@do wait\n",
+  ]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.handlers.onPrompt("Please call", "en-US");
+  await t.session.idle();
+  t.business.handlers.onPrompt("You're booked. Goodbye.", "en-US");
+  await new Promise((r) => setTimeout(r, 10));
+  t.business.handlers.onClosed("hung up");
+  release();
+  await t.session.idle();
+  assert.equal(t.caller.heard.at(-1), "You are booked for Friday at nine.");
+  assert.match(t.llm.seen.at(-1)!.at(-1)!.content, /business has hung up/);
+});
+
+test("words queued behind earlier speech are marked with when they will start, and interruptions are reported", async () => {
+  const t = setup(["@caller Hello there.\n", "@caller Second thing.\n"]);
+  t.caller.pending = 0;
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.pending = 4200;
+  t.caller.handlers.onPrompt("Go on", "en-US");
+  await t.session.idle();
+  const said = t.transcript.filter((e) => e.who === "agent->caller");
+  assert.equal(said[0]!.delayMs, undefined);
+  assert.equal(said[1]!.delayMs, 4200);
 });

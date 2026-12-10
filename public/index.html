@@ -5,57 +5,523 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phone Interpreter</title>
 <style>
-  :root { color-scheme: light dark; --fg: #1c1b1a; --bg: #faf8f5; --muted: #6b6762; --accent: #1f6f5c; --danger: #b3392f; --line: #e2ddd6; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #f1eee9; --bg: #171615; --muted: #a39e97; --accent: #58b79f; --danger: #e0766c; --line: #33302d; } }
+  :root { color-scheme: light dark; --fg: #1c1b1a; --bg: #faf8f5; --card: #ffffff; --muted: #6b6762; --accent: #1f6f5c; --tint: #e3f0ec; --danger: #b3392f; --line: #e2ddd6; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #f1eee9; --bg: #171615; --card: #201e1d; --muted: #a39e97; --accent: #58b79f; --tint: #1d312c; --danger: #e0766c; --line: #33302d; } }
   * { box-sizing: border-box; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", "Noto Sans TC", sans-serif; }
-  main { width: min(34rem, 100% - 2.5rem); padding: 2.5rem 0; }
-  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .6rem; letter-spacing: -.01em; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", "Noto Sans TC", sans-serif; }
+  main { width: min(58rem, 100% - 2.5rem); margin: 0 auto; padding: 3rem 0 4rem; }
+  h1 { font-size: clamp(1.9rem, 4.5vw, 2.7rem); line-height: 1.12; margin: 0 0 .8rem; letter-spacing: -.02em; max-width: 18em; text-wrap: balance; }
+  .lede { font-size: 1.1rem; max-width: 38em; margin: 0 0 2rem; }
   p { margin: 0 0 1rem; }
   .muted { color: var(--muted); font-size: .93rem; }
-  button { font: inherit; font-weight: 600; padding: .85rem 1.6rem; border-radius: 999px; border: 0; background: var(--accent); color: var(--bg); cursor: pointer; }
+  a { color: var(--accent); }
+
+  /* Who talks to whom. The same picture is relabelled as the visitor makes choices below. */
+  .map { background: var(--card); border: 1px solid var(--line); border-radius: 1.1rem; padding: 1.5rem 1.4rem 1.3rem; margin: 0 0 2.6rem; }
+  .route { display: grid; grid-template-columns: minmax(0, 1fr) minmax(5rem, .8fr) minmax(0, 1fr) minmax(5rem, .8fr) minmax(0, 1fr); align-items: center; }
+  .node { text-align: center; padding: .9rem .6rem; border: 1.5px dashed var(--line); border-radius: .9rem; }
+  .node strong { display: block; font-size: 1.02rem; }
+  .node .tag { display: inline-block; margin-top: .35rem; padding: .08rem .6rem; border-radius: 999px; font-size: .76rem; font-weight: 600; color: var(--muted); border: 1px solid var(--line); }
+  .node.you { border: 2px solid var(--accent); background: var(--tint); }
+  .node.you .tag { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+  .node.hub { border-style: solid; }
+  .link { text-align: center; font-size: .8rem; color: var(--muted); padding: 0 .4rem; }
+  .link b { display: block; color: var(--fg); font-size: .9rem; }
+  .link::before, .link::after { content: ""; display: block; height: 0; border-top: 2px solid var(--line); margin: .35rem 0; }
+  .link::before { margin-top: 0; }
+  .steps { list-style: none; counter-reset: s; display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; padding: 0; margin: 1.4rem 0 0; font-size: .88rem; color: var(--muted); }
+  .steps li { counter-increment: s; }
+  .steps li::before { content: counter(s); display: grid; place-items: center; width: 1.5rem; height: 1.5rem; margin-bottom: .35rem; border-radius: 50%; background: var(--tint); color: var(--accent); font-weight: 700; font-size: .8rem; }
+  .steps b { color: var(--fg); font-weight: 600; }
+
+  /* The three choices, in order. */
+  .stage { display: grid; grid-template-columns: 2.2rem 1fr; column-gap: .9rem; margin: 0 0 2rem; }
+  .stage > .num { grid-row: span 2; width: 2.2rem; height: 2.2rem; display: grid; place-items: center; border-radius: 50%; background: var(--fg); color: var(--bg); font-weight: 700; }
+  .stage h2 { font-size: 1.2rem; margin: .2rem 0 .8rem; }
+  .stage > div { grid-column: 2; min-width: 0; }
+  .options { display: grid; grid-template-columns: 1fr 1fr; gap: .8rem; border: 0; padding: 0; margin: 0; }
+  .option { display: block; position: relative; padding: .9rem 1rem .9rem 2.6rem; background: var(--card); border: 1.5px solid var(--line); border-radius: .9rem; cursor: pointer; }
+  .option:has(input:checked) { border-color: var(--accent); background: var(--tint); }
+  .option:has(input:focus-visible) { outline: 3px solid var(--fg); outline-offset: 2px; }
+  .option input { position: absolute; left: 1rem; top: 1.15rem; accent-color: var(--accent); }
+  .option span { display: block; font-weight: 600; }
+  .option small { display: block; color: var(--muted); font-size: .88rem; margin-top: .15rem; }
+  .pick { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.6rem; }
+  .pick label { display: flex; align-items: center; gap: .5rem; }
+  select { font: inherit; padding: .45rem .6rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+  #brief-box { margin: 0 0 1.1rem; }
+  #brief-box > p { margin: 0 0 .5rem; font-weight: 600; }
+  #customers { grid-template-columns: repeat(3, 1fr); margin-bottom: .6rem; }
+  button { font: inherit; font-weight: 600; padding: .85rem 1.7rem; border-radius: 999px; border: 0; background: var(--accent); color: var(--bg); cursor: pointer; }
   button[data-state="live"] { background: var(--danger); }
   button:disabled { opacity: .55; cursor: default; }
   button:focus-visible { outline: 3px solid var(--fg); outline-offset: 3px; }
-  .pick { display: flex; align-items: center; gap: .6rem; }
-  select { font: inherit; padding: .45rem .6rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
-  #status { min-height: 1.6em; margin: 1rem 0 2rem; }
-  hr { border: 0; border-top: 1px solid var(--line); margin: 0 0 1.5rem; }
-  ul { padding-left: 1.2rem; margin: 0 0 1rem; }
+  .go { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem; margin: 0 0 .8rem; }
+  #status { margin: 0; min-height: 1.6em; }
+  .dial { font-size: clamp(1.6rem, 5vw, 2.3rem); font-weight: 700; letter-spacing: .01em; margin: 0 0 .7rem; }
+  .dial a { color: var(--fg); text-decoration-color: var(--accent); text-underline-offset: .2em; }
+  ul.plain { padding-left: 1.2rem; margin: 0 0 1rem; }
+  body.on-call .stage.choice { opacity: .5; pointer-events: none; }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0 1.2rem; }
+
+  /* The call as it happens: the customer's line on the left, the restaurant's on the right. */
+  #live { margin: 2.2rem 0 0; }
+  .lanes { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1.5rem; row-gap: .6rem; align-items: start; }
+  .lane-head { position: sticky; top: 0; z-index: 1; background: var(--bg); padding: .5rem 0; border-bottom: 1px solid var(--line); font-weight: 600; font-size: .93rem; display: flex; flex-wrap: wrap; gap: .3rem .6rem; align-items: baseline; }
+  .lane-head.them { grid-column: 2; }
+  .chip { font-weight: 500; font-size: .8rem; color: var(--muted); }
+  .chip[data-state="dialing"], .chip[data-state="connected"] { color: var(--accent); }
+  .chip[data-state="connected"]::before { content: "● "; }
+  .chip[data-state="business_failed"] { color: var(--danger); }
+  .line { max-width: 88%; padding: .55rem .8rem; border-radius: .9rem; border: 1px solid var(--line); background: var(--card); overflow-wrap: anywhere; }
+  .line b { display: block; font-size: .74rem; font-weight: 600; letter-spacing: .02em; color: var(--muted); }
+  .line .tr { display: block; margin-top: .35rem; padding-top: .35rem; border-top: 1px dashed var(--line); font-size: .9rem; color: var(--muted); }
+  .line s { color: var(--muted); opacity: .7; }
+  .line.agent { background: var(--tint); border-color: color-mix(in srgb, var(--accent) 35%, var(--bg)); }
+  .line.caller { grid-column: 1; justify-self: start; }
+  .line.agent.to-caller { grid-column: 1; justify-self: end; }
+  .line.agent.to-business { grid-column: 2; justify-self: start; }
+  .line.business { grid-column: 2; justify-self: end; }
+  #result { background: var(--card); border: 2px solid var(--accent); border-radius: 1rem; padding: 1rem 1.2rem; margin: 0 0 1.2rem; }
+  #result[data-outcome="not_booked"], #result[data-outcome="unclear"] { border-color: var(--muted); }
+  #replay { margin: 0 0 1.2rem; padding: .8rem 1.2rem 1rem; background: var(--card); border: 1px solid var(--line); border-radius: 1rem; }
+  #replay figcaption { font-size: .9rem; font-weight: 600; margin-bottom: .5rem; }
+  #replay audio { display: block; width: 100%; }
+  #past { margin: 2.5rem 0 0; }
+  #past h2 { font-size: 1.2rem; margin: 0 0 .3rem; }
+  #past-list { list-style: none; padding: 0; margin: 0 0 .8rem; border-top: 1px solid var(--line); }
+  #past-list li { display: flex; align-items: center; gap: .8rem; padding: .55rem 0; border-bottom: 1px solid var(--line); }
+  #past-list .open { flex: 1; min-width: 0; text-align: left; padding: .2rem 0; border-radius: .3rem; background: none; color: var(--fg); font-weight: 400; }
+  #past-list .open b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #past-list .open span { color: var(--muted); font-size: .88rem; }
+  #past-list .open:hover b { color: var(--accent); }
+  button.quiet { padding: .35rem .9rem; background: none; color: var(--muted); border: 1px solid var(--line); font-weight: 500; font-size: .88rem; }
+  #result .badge { font-size: .74rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); }
+  #result[data-outcome="not_booked"] .badge, #result[data-outcome="unclear"] .badge { color: var(--muted); }
+  #result h2 { font-size: 1.15rem; margin: .15rem 0 .6rem; line-height: 1.35; }
+  #result dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; margin: 0; font-size: .95rem; }
+  #result dt { color: var(--muted); }
+  #result dd { margin: 0; }
+
+  @media (max-width: 44rem) {
+    .route { grid-template-columns: 1fr; }
+    .link { padding: .5rem 0; }
+    .link::before, .link::after { display: none; }
+    .link b { display: inline; }
+    .link b::after { content: " · "; color: var(--muted); font-weight: 400; }
+    .steps { grid-template-columns: 1fr 1fr; }
+    .options, #customers { grid-template-columns: 1fr; }
+    .lanes { grid-template-columns: 1fr; }
+    .lane-head.them { display: none; }
+    .line.caller, .line.agent.to-caller, .line.agent.to-business, .line.business { grid-column: 1; }
+  }
+  @media (prefers-reduced-motion: no-preference) { .line { animation: rise .25s ease-out; } @keyframes rise { from { opacity: 0; transform: translateY(6px); } } }
 </style>
 </head>
 <body>
 <main>
   <h1>An assistant that makes the call you can't</h1>
-  <p>Tell it what you need in your own language. It phones the business, speaks their language, checks with you when a decision is yours, and tells you what was agreed.</p>
-  <p class="pick">
-    <label for="lang">I'll speak</label>
-    <select id="lang">
-      <option value="en-US">English</option>
-      <option value="zh-TW">中文</option>
-      <option value="es-US">Español</option>
-      <option value="">Detect it (English or Spanish)</option>
-    </select>
-  </p>
-  <button id="call" type="button">Start talking</button>
-  <p id="status" role="status" aria-live="polite"></p>
+  <p class="lede">Need a table at a restaurant that only takes bookings by phone, in a language you don't speak? Tell the assistant in your own language. It phones them, speaks theirs, comes back to you when a decision is yours, and tells you what was agreed.</p>
+
+  <section class="map" aria-label="How a call works">
+    <div class="route">
+      <div class="node" id="n-customer"><strong>Customer</strong><span class="tag"></span></div>
+      <div class="link"><b id="l-customer"></b><span id="m-customer"></span></div>
+      <div class="node hub"><strong>AI assistant</strong><span class="tag">on both lines at once</span></div>
+      <div class="link"><b id="l-restaurant"></b><span id="m-restaurant"></span></div>
+      <div class="node" id="n-restaurant"><strong>Restaurant</strong><span class="tag"></span></div>
+    </div>
+    <ol class="steps">
+      <li><b>Ask.</b> The customer says what they need, in their own language.</li>
+      <li><b>Call.</b> The assistant phones the restaurant and speaks its language.</li>
+      <li><b>Check back.</b> A full table, a deposit? It holds the line and asks the customer.</li>
+      <li><b>Result.</b> Both sides agree, and what was booked is written out below.</li>
+    </ol>
+  </section>
+
+  <section class="stage choice">
+    <span class="num">1</span>
+    <h2>Pick your side</h2>
+    <div>
+      <fieldset class="options">
+        <label class="option">
+          <input type="radio" name="flow" value="customer" checked>
+          <span>Be the customer</span>
+          <small>You talk to the assistant. It phones a restaurant whose host is an AI.</small>
+        </label>
+        <label class="option">
+          <input type="radio" name="flow" value="restaurant">
+          <span>Be the restaurant</span>
+          <small>A simulated customer wants a table. The assistant rings you: answer however you like, and make it difficult.</small>
+        </label>
+      </fieldset>
+    </div>
+  </section>
+
+  <section class="stage choice">
+    <span class="num">2</span>
+    <h2>Pick how you connect</h2>
+    <div>
+      <fieldset class="options">
+        <label class="option">
+          <input type="radio" name="via" value="web" checked>
+          <span>In this browser</span>
+          <small>Uses your microphone. Choose the languages, and watch both lines with a translation as they happen.</small>
+        </label>
+        <label class="option" id="via-phone">
+          <input type="radio" name="via" value="phone">
+          <span>From a phone</span>
+          <small>Dial a US number. Speak English or Spanish; the restaurant answers in Mandarin.</small>
+        </label>
+      </fieldset>
+    </div>
+  </section>
+
+  <section class="stage">
+    <span class="num">3</span>
+    <h2 id="go-title">Choose the languages and start</h2>
+    <div id="web-panel">
+      <p class="pick">
+        <label>I'll speak
+          <select id="lang">
+            <option value="en-US">English</option>
+            <option value="zh-TW">中文</option>
+            <option value="es-US">Español</option>
+          </select>
+        </label>
+        <label><span id="other-label">The restaurant speaks</span>
+          <select id="other">
+            <option value="zh-TW">中文</option>
+            <option value="en-US">English</option>
+            <option value="es-US">Español</option>
+          </select>
+        </label>
+      </p>
+      <div id="brief-box" hidden>
+        <p id="customers-label">Who phones you</p>
+        <fieldset class="options" id="customers" aria-labelledby="customers-label"></fieldset>
+        <p class="muted" style="font-weight:400">The customer is played by an AI, in text. You hear only the assistant, as a restaurant would.</p>
+      </div>
+      <div class="go">
+        <button id="call" type="button">Start talking</button>
+        <p id="status" role="status" aria-live="polite"></p>
+      </div>
+      <p class="muted" id="hint"></p>
+    </div>
+    <div id="phone-panel" hidden>
+      <p class="dial"><a id="tel"></a></p>
+      <ul class="plain muted">
+        <li>Say what you need in English or Spanish. The assistant works out which.</li>
+        <li>Try: “I'd like a table for four at Moon Rabbit Kitchen this Saturday at seven.”</li>
+        <li>The transcript and translation appear only for calls made in this browser.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="live" hidden aria-label="The call as it happens">
+    <div id="result" hidden>
+      <span class="badge"></span>
+      <h2></h2>
+      <dl></dl>
+    </div>
+    <figure id="replay" hidden>
+      <figcaption>Recording of the assistant's phone call to the restaurant</figcaption>
+      <audio controls preload="none"></audio>
+    </figure>
+    <div class="lanes" id="lanes">
+      <div class="lane-head" id="us-name">You and the assistant</div>
+      <div class="lane-head them"><span id="them-name">The assistant and the business</span> <span class="chip" id="chip">Not called yet</span></div>
+    </div>
+  </section>
+
+  <section id="past" hidden>
+    <h2>Your past calls</h2>
+    <p class="muted">Kept in this browser only, until you delete them. The server does not keep them.</p>
+    <ul id="past-list"></ul>
+    <button type="button" class="quiet" id="past-clear">Delete all</button>
+  </section>
+
   <hr>
-  <p class="muted">Try: “I'd like a table for four at Moon Rabbit Kitchen this Saturday at seven.”</p>
-  <ul class="muted">
-    <li>This is a demo. The businesses it can phone are fictional.</li>
-    <li>It tells the business it is an AI assistant, and it never pays for anything.</li>
-    <li>Calls are limited to ten minutes. Your browser will ask to use the microphone.</li>
-    <li id="phone" hidden>Prefer a phone? Call <a id="tel"></a>.</li>
+  <ul class="plain muted">
+    <li>This is a demo. The restaurants are fictional, and nothing is really booked.</li>
+    <li>The assistant always says it is an AI, and it never pays for anything.</li>
+    <li>The assistant's call to the AI-run restaurant is recorded so you can play it back here; the server deletes it within the hour, and a copy stays in this browser under “Your past calls”. Your own line is not recorded.</li>
+    <li>Calls are limited to ten minutes.</li>
   </ul>
 </main>
 <script src="/voice-sdk.js"></script>
 <script>
-  const button = document.getElementById("call");
-  const picker = document.getElementById("lang");
+  const $ = (id) => document.getElementById(id);
+  const button = $("call");
+  const picker = $("lang");
+  const otherPicker = $("other");
+  const status = $("status");
+  let call = null;
+  let phone = "";
   if ((navigator.language || "").startsWith("zh")) picker.value = "zh-TW";
   else if ((navigator.language || "").startsWith("es")) picker.value = "es-US";
-  const status = document.getElementById("status");
-  let call = null;
+
+  // --- The choices: which side, how to connect, which languages. The picture at the top follows them. ---
+  const NAMES = { "en-US": "English", "zh-TW": "中文", "es-US": "Español" };
+  const checked = (name) => document.querySelector(`input[name=${name}]:checked`).value;
+  const flow = () => checked("flow");
+  const via = () => (flow() === "restaurant" ? "web" : checked("via"));
+  const startLabel = () => (flow() === "restaurant" ? "Open the restaurant line" : "Start talking");
+  function differ() {
+    if (otherPicker.value === picker.value) otherPicker.value = picker.value === "zh-TW" ? "en-US" : "zh-TW";
+  }
+  function node(id, mine, tag) {
+    $(id).classList.toggle("you", mine);
+    $(id).querySelector(".tag").textContent = tag;
+  }
+  function arrange() {
+    const hosting = flow() === "restaurant";
+    const byPhone = via() === "phone";
+    differ();
+
+    // A phone cannot be rung from here, so the restaurant side is browser only.
+    $("via-phone").hidden = hosting || !phone;
+    if (hosting) document.querySelector("input[name=via][value=web]").checked = true;
+    $("web-panel").hidden = byPhone;
+    $("phone-panel").hidden = !byPhone;
+    $("go-title").textContent = byPhone ? "Call this number" : hosting ? "Choose the languages and open your line" : "Choose the languages and start";
+    $("other-label").textContent = hosting ? "The customer speaks" : "The restaurant speaks";
+    $("brief-box").hidden = !hosting;
+    $("hint").textContent = hosting
+      ? "Try: say that time is full, ask for a deposit, or ask about allergies, and see what comes back."
+      : "Try: “I'd like a table for four at Moon Rabbit Kitchen this Saturday at seven.”";
+    if (!call) button.textContent = startLabel();
+
+    node("n-customer", !hosting, hosting ? "Simulated by AI" : "You");
+    node("n-restaurant", hosting, hosting ? "You" : "AI host");
+    const customer = hosting ? otherPicker.value : picker.value;
+    const restaurant = hosting ? picker.value : otherPicker.value;
+    $("l-customer").textContent = byPhone ? "English or Español" : NAMES[customer];
+    $("l-restaurant").textContent = byPhone ? NAMES["zh-TW"] : NAMES[restaurant];
+    $("m-customer").textContent = hosting ? "in text" : byPhone ? "phone call" : "browser call";
+    $("m-restaurant").textContent = hosting ? "browser call" : "phone call";
+  }
+  document.querySelectorAll("input[name=flow], input[name=via]").forEach((r) => r.addEventListener("change", arrange));
+  picker.addEventListener("change", arrange);
+  otherPicker.addEventListener("change", () => {
+    if (otherPicker.value === picker.value) picker.value = otherPicker.value === "zh-TW" ? "en-US" : "zh-TW";
+    arrange();
+  });
+
+  // --- The call as it happens ---
+  const livePanel = $("live");
+  const lanes = $("lanes");
+  const chip = $("chip");
+  const themName = $("them-name");
+  const result = $("result");
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; };
+  const CHIPS = { dialing: "Ringing…", connected: "On the line", business_failed: "Did not connect", business_ended: "Call ended" };
+  const BADGES = { booked: "Booked", not_booked: "Not booked", unclear: "Not confirmed" };
+  const KINDS = { caller: "caller", business: "business", "agent->caller": "agent to-caller", "agent->business": "agent to-business" };
+  let feed = null;
+  let hosting = false;
+  let businessName = "The business";
+  const usName = $("us-name");
+
+  // Two short tones, like a phone ringing, when the assistant calls the visitor's restaurant.
+  function ring() {
+    try {
+      const ctx = new AudioContext();
+      [0, 0.45].forEach((at) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 440;
+        gain.gain.setValueAtTime(0.12, ctx.currentTime + at);
+        gain.gain.setValueAtTime(0, ctx.currentTime + at + 0.3);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(ctx.currentTime + at);
+        osc.stop(ctx.currentTime + at + 0.32);
+      });
+      setTimeout(() => ctx.close(), 1500);
+    } catch {}
+  }
+  function heads() {
+    usName.textContent = hosting ? "The customer (simulated) and the assistant" : "You and the assistant";
+    themName.textContent = hosting ? "The assistant and you" : "The assistant and " + (businessName === "The business" ? "the business" : businessName);
+  }
+  const lineNodes = new Map();
+
+  function show(e) {
+    if (e.type === "line") {
+      const who = e.who === "caller" ? (hosting ? "Customer" : "You") : e.who === "business" ? (hosting ? "You" : businessName) : "Assistant";
+      const node = el("div", "line " + KINDS[e.who]);
+      node.append(el("b", "", who), el("span", "", e.text));
+      if (e.lang) node.lastChild.lang = e.lang;
+      lineNodes.set(e.id, node);
+      lanes.append(node);
+      if (!replaying) node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    } else if (e.type === "cut") {
+      // The listener talked over this line: show how far it got, and strike what was never heard.
+      const node = lineNodes.get(e.id);
+      const span = node?.querySelector("span:not(.tr)");
+      if (!span || node.classList.contains("cut")) return;
+      const full = span.textContent;
+      const heard = (e.heard || "").trim();
+      node.classList.add("cut");
+      if (heard && full.startsWith(heard) && heard.length < full.length) {
+        span.replaceChildren(heard, el("s", "", full.slice(heard.length)));
+      } else if (!heard) {
+        span.replaceChildren(el("s", "", full));
+      }
+      node.querySelector("b").append(" · interrupted");
+    } else if (e.type === "translation") {
+      lineNodes.get(e.id)?.append(el("span", "tr", e.text));
+    } else if (e.type === "setup") {
+      hosting = e.flow === "restaurant";
+      heads();
+    } else if (e.type === "status") {
+      if (e.business) businessName = e.business.name;
+      heads();
+      if (CHIPS[e.state]) { chip.textContent = CHIPS[e.state]; chip.dataset.state = e.state; }
+      // The visitor's line is already open; this is the moment the assistant starts talking to them.
+      if (hosting && e.state === "connected" && call) {
+        ring();
+        status.textContent = "Your line is ringing. Say hello to pick up.";
+      }
+    } else if (e.type === "recording") {
+      // A saved call plays its own copy; the server's has long been deleted.
+      if (replaying) return;
+      $("replay").querySelector("audio").src = e.url;
+      $("replay").hidden = false;
+    } else if (e.type === "result") {
+      result.dataset.outcome = e.outcome;
+      result.querySelector(".badge").textContent = BADGES[e.outcome] || "";
+      result.querySelector("h2").textContent = e.headline;
+      const dl = result.querySelector("dl");
+      dl.replaceChildren(...e.details.flatMap((d) => [el("dt", "", d.label), el("dd", "", d.value)]));
+      result.hidden = false;
+      if (!replaying) result.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+
+  // --- Past calls: everything a call showed, and its recording, kept in this browser's own storage. ---
+  const store = (() => {
+    let db;
+    const open = () => (db ??= new Promise((res, rej) => {
+      const r = indexedDB.open("phone-interpreter", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("calls", { keyPath: "id" });
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    }));
+    const run = async (mode, fn) => {
+      const d = await open();
+      return new Promise((res, rej) => {
+        const tx = d.transaction("calls", mode);
+        const req = fn(tx.objectStore("calls"));
+        tx.oncomplete = () => res(req.result);
+        tx.onerror = () => rej(tx.error);
+      });
+    };
+    return {
+      put: (c) => run("readwrite", (s) => s.put(c)),
+      all: () => run("readonly", (s) => s.getAll()),
+      remove: (id) => run("readwrite", (s) => s.delete(id)),
+      clear: () => run("readwrite", (s) => s.clear()),
+    };
+  })();
+  const KEEP = 30;
+  let current = null;
+  let replaying = false;
+  let saveTimer;
+
+  function save(record) {
+    if (!record.events.some((e) => e.type === "line")) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => store.put(record).then(listCalls).catch(() => {}), 400);
+  }
+  function remember(e) {
+    const record = current;
+    if (!record) return;
+    record.events.push(e);
+    save(record);
+    if (e.type !== "recording") return;
+    // Take a copy of the audio now: the server only keeps it for a short while.
+    fetch(e.url).then((r) => (r.ok ? r.blob() : null)).then((blob) => {
+      if (!blob) return;
+      record.audio = blob;
+      save(record);
+    }).catch(() => {});
+  }
+  async function listCalls() {
+    let calls = [];
+    try { calls = (await store.all()).sort((a, b) => b.at - a.at); } catch { return; }
+    calls.slice(KEEP).forEach((c) => store.remove(c.id));
+    calls = calls.slice(0, KEEP);
+    $("past").hidden = !calls.length;
+    $("past-list").replaceChildren(...calls.map((c) => {
+      const outcome = c.events.findLast((e) => e.type === "result");
+      const open = el("button", "open");
+      open.type = "button";
+      open.append(
+        el("b", "", outcome ? `${BADGES[outcome.outcome]}: ${outcome.headline}` : "No result recorded"),
+        el("span", "", [
+          new Date(c.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }),
+          c.flow === "restaurant" ? "you were the restaurant" : "you were the customer",
+          c.audio ? "with recording" : "",
+        ].filter(Boolean).join(" · ")),
+      );
+      open.addEventListener("click", () => openCall(c));
+      const remove = el("button", "quiet", "Delete");
+      remove.type = "button";
+      remove.addEventListener("click", () => store.remove(c.id).then(listCalls));
+      const li = el("li");
+      li.append(open, remove);
+      return li;
+    }));
+  }
+  function openCall(c) {
+    if (call) return;
+    reset();
+    replaying = true;
+    c.events.forEach(show);
+    replaying = false;
+    if (c.audio) {
+      $("replay").querySelector("audio").src = URL.createObjectURL(c.audio);
+      $("replay").hidden = false;
+    }
+    livePanel.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+  $("past-clear").addEventListener("click", () => {
+    if (confirm("Delete every saved call from this browser?")) store.clear().then(listCalls);
+  });
+  listCalls();
+
+  function reset() {
+    feed?.close();
+    feed = null;
+    current = null;
+    lanes.querySelectorAll(".line").forEach((n) => n.remove());
+    lineNodes.clear();
+    result.hidden = true;
+    $("replay").hidden = true;
+    $("replay").querySelector("audio").removeAttribute("src");
+    chip.textContent = "Not called yet";
+    delete chip.dataset.state;
+    businessName = "The business";
+    hosting = false;
+    heads();
+    document.body.classList.add("watching");
+    livePanel.hidden = false;
+  }
+
+  /** Shows a call as it happens. With `keep`, it is also saved in this browser. */
+  function watch(view, keep) {
+    reset();
+    if (keep) current = { id: view, at: Date.now(), ...keep, events: [] };
+    // Stays open after the call, so the written result still arrives.
+    feed = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws/live/" + view);
+    feed.onmessage = (m) => {
+      const e = JSON.parse(m.data);
+      show(e);
+      remember(e);
+    };
+  }
 
   const set = (state, label, message) => {
     button.dataset.state = state;
@@ -63,7 +529,7 @@
     button.disabled = state === "busy";
     status.textContent = message;
   };
-  const idle = (message = "") => { call = null; set("idle", "Start talking", message); };
+  const idle = (message = "") => { call = null; document.body.classList.remove("on-call"); set("idle", startLabel(), message); };
 
   async function start() {
     set("busy", "Connecting…", "");
@@ -74,9 +540,16 @@
       const device = new Twilio.Device(body.token);
       // A device error while a call is up is not the end of the call; the call reports its own.
       device.on("error", (e) => { if (!call || call.status() === "closed") idle(e.message); });
-      const lang = document.getElementById("lang").value;
-      call = await device.connect(lang ? { params: { lang } } : undefined);
-      call.on("accept", () => set("live", "Hang up", "You're connected. Go ahead and speak."));
+      const lang = picker.value;
+      const asRestaurant = flow() === "restaurant";
+      if (body.view) watch(body.view, { flow: flow(), mine: lang, other: otherPicker.value });
+      const params = { flow: flow(), other: otherPicker.value, ...(lang && { lang }), ...(body.view && { view: body.view }) };
+      if (asRestaurant) params.customer = document.querySelector("input[name=customer]:checked")?.value || "";
+      document.body.classList.add("on-call");
+      call = await device.connect({ params });
+      call.on("accept", () => set("live", "Hang up", asRestaurant
+        ? "Your line is open. A customer is talking to the assistant; your phone will ring in a moment."
+        : "You're connected. Go ahead and speak."));
       call.on("disconnect", () => { device.destroy(); idle("Call ended."); });
       call.on("cancel", () => { device.destroy(); idle("Call ended."); });
       call.on("error", (e) => { device.destroy(); idle(e.message); });
@@ -85,14 +558,27 @@
     }
   }
 
+  // Opened as /?view=<id> the page only shows that call, for a second screen.
+  const shared = new URLSearchParams(location.search).get("view");
+  if (shared) watch(shared);
+
   button.addEventListener("click", () => (call ? call.disconnect() : start()));
+  arrange();
 
   fetch("/health").then((r) => r.json()).then((h) => {
+    $("customers").replaceChildren(...(h.customers || []).map((c, i) => {
+      const input = el("input");
+      Object.assign(input, { type: "radio", name: "customer", value: c.id, checked: i === 0 });
+      const label = el("label", "option");
+      label.append(input, el("span", "", c.title), el("small", "", c.summary));
+      return label;
+    }));
     if (!h.phone) return;
-    const tel = document.getElementById("tel");
-    tel.href = "tel:" + h.phone;
-    tel.textContent = h.phone;
-    document.getElementById("phone").hidden = false;
+    phone = h.phone;
+    const us = phone.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
+    $("tel").href = "tel:" + phone;
+    $("tel").textContent = us ? `+1 (${us[1]}) ${us[2]}-${us[3]}` : phone;
+    arrange();
   }).catch(() => {});
 </script>
 </body>

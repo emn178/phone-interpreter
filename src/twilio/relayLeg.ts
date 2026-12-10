@@ -142,6 +142,10 @@ export class RelayLeg implements CallLeg {
     this.send({ type: "sendDigits", digits });
   }
 
+  pendingMs(): number {
+    return Math.max(0, this.playingUntil - Date.now());
+  }
+
   hangup() {
     if (this.closed) return;
     this.closed = true;

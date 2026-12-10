@@ -10,13 +10,18 @@ export function directory(
     restaurant: process.env.TWILIO_RESTAURANT_NUMBER,
     clinic: process.env.TWILIO_CLINIC_NUMBER,
   },
+  /** The language the demo restaurant answers in. The visitor to the web page can pick it. */
+  restaurantLanguage = "zh-TW",
 ): DirectoryEntry[] {
+  const mandarin = restaurantLanguage.toLowerCase().startsWith("zh");
   return [
     {
       id: "moon_rabbit",
       name: "Moon Rabbit Kitchen (月兔小館)",
-      description: "A small Taiwanese restaurant in Taipei. Takes reservations by phone only. The staff speak Mandarin.",
-      language: "zh-TW",
+      description: mandarin
+        ? "A small Taiwanese restaurant in Taipei. Takes reservations by phone only. The staff speak Mandarin."
+        : "A small Taiwanese restaurant. Takes reservations by phone only.",
+      language: restaurantLanguage,
       collect: ["the name for the reservation", "the day and time", "how many people", "a phone number the restaurant can reach them on"],
       number: numbers.restaurant ?? "",
     },
@@ -29,4 +34,23 @@ export function directory(
       number: numbers.clinic ?? "",
     },
   ].filter((e) => e.number);
+}
+
+const RESTAURANT_NEEDS = ["the name for the reservation", "the day and time", "how many people", "a phone number the restaurant can reach them on"];
+
+/**
+ * The directory for the "play the restaurant" demo: one place, whose phone is answered
+ * by the visitor to the web page in the language they picked.
+ */
+export function hostedDirectory(language: string): DirectoryEntry[] {
+  return [
+    {
+      id: "lantern_house",
+      name: "Lantern House",
+      description: "A restaurant that takes reservations by phone. A person answers.",
+      language,
+      collect: RESTAURANT_NEEDS,
+      number: "web",
+    },
+  ];
 }

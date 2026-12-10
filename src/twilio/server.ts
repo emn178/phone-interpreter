@@ -7,6 +7,7 @@
  *   WS   /ws/demo/:id      ConversationRelay for that demo business's front desk
  *   GET  /                 web page with a call button (no phone needed)
  *   GET  /token            short-lived token for that page's browser call
+ *   WS   /ws/live/:id      the call as it happens, for the page that started it
  */
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
@@ -15,13 +16,16 @@ import formbody from "@fastify/formbody";
 import websocket from "@fastify/websocket";
 import Fastify, { type FastifyRequest } from "fastify";
 import twilio from "twilio";
-import { directory } from "../core/directory.ts";
+import { SimulatedCaller } from "../core/customer.ts";
+import { directory, hostedDirectory } from "../core/directory.ts";
 import type { Dialer } from "../core/leg.ts";
 import { ClaudeLlm } from "../core/llm.ts";
-import { businessPrompt, interpreterPrompt } from "../core/prompts.ts";
-import { InterpreterSession } from "../core/session.ts";
+import { sameLanguage, summarize, translate } from "../core/notes.ts";
+import { businessPrompt, customerBrief, customerPrompt, CUSTOMERS, interpreterPrompt } from "../core/prompts.ts";
+import { InterpreterSession, type SessionStatus, type TranscriptEntry } from "../core/session.ts";
 import { SoloAgent } from "../core/solo.ts";
 import { UsageLimits } from "./limits.ts";
+import { LiveHub, type Flow, type LiveFeed } from "./live.ts";
 import { RelayLeg, type RelayInbound } from "./relayLeg.ts";
 import { relayTwiml } from "./twiml.ts";
 
@@ -40,6 +44,17 @@ const llm = new ClaudeLlm();
 const dir = directory();
 const limits = new UsageLimits();
 const sessions = new Map<string, InterpreterSession>();
+/** Feeds stay readable for a while after the call, so the page keeps its result. */
+const live = new LiveHub((limits.maxSessionMinutes + 30) * 60_000);
+
+/** Test aid: a phone call with no page behind it shows up on the page that was opened last. Off unless WATCH_PHONE_CALLS=true. */
+const watchPhoneCalls = process.env.WATCH_PHONE_CALLS === "true";
+
+/**
+ * Test aid: the choices a plain phone call is treated as having made on the web page,
+ * e.g. PHONE_CHOICES="flow=restaurant&lang=en-US&other=zh-TW" to answer the assistant's call from a phone.
+ */
+const phoneChoices = Object.fromEntries(new URLSearchParams(process.env.PHONE_CHOICES ?? ""));
 
 mkdirSync("logs", { recursive: true });
 
@@ -52,6 +67,38 @@ function fromTwilio(req: FastifyRequest, url: string, params: Record<string, str
 const callerLanguages = (process.env.CALLER_TTS_LANGUAGES ?? "en-US").split(",").map((s) => s.trim());
 /** Languages a caller can pick up front. Automatic detection does not cover all of them (Mandarin, for one). */
 const pickable = new Set(["en-US", "es-US", "zh-TW"]);
+const pick = (lang: string | undefined) => (lang && pickable.has(lang) ? lang : undefined);
+
+/**
+ * What the web page chose for a call, kept from the moment Twilio asks how to handle it
+ * until the call's WebSocket opens. `mine` is the visitor's language, `other` the other side's.
+ */
+interface Choice {
+  flow: Flow;
+  mine?: string;
+  other?: string;
+  brief: string;
+  at: number;
+}
+const choices = new Map<string, Choice>();
+const takeChoice = (sessionId: string): Choice | undefined => {
+  const c = choices.get(sessionId);
+  choices.delete(sessionId);
+  for (const [id, old] of choices) if (Date.now() - old.at > 120_000) choices.delete(id);
+  return c;
+};
+
+/**
+ * The demo restaurant answers in whatever language the session that is ringing it asked for.
+ * The outbound call cannot carry that to the restaurant's number, so it is left here just before dialing.
+ */
+const deskLanguages: Array<{ language: string; at: number }> = [];
+const takeDeskLanguage = (fallback: string): string => {
+  while (deskLanguages.length && Date.now() - deskLanguages[0]!.at > 60_000) deskLanguages.shift();
+  return deskLanguages.shift()?.language ?? fallback;
+};
+/** A person answering takes shorter breaths between sentences than the scripted desk. */
+const humanDeskPauseMs = Number(process.env.HUMAN_DESK_PAUSE_MS ?? 1200);
 const callerRelay = (params: Record<string, string>, language?: string) =>
   language
     ? fixedRelay("/ws/relay", language, { ...params, language })
@@ -68,6 +115,44 @@ const recordCalls = process.env.RECORD_CALLS === "true";
 function record(callSid: string) {
   if (!recordCalls) return;
   client.calls(callSid).recordings.create({ recordingChannels: "dual" }).catch((e: Error) => console.error(`recording failed: ${e.message}`));
+}
+
+/**
+ * The assistant's call to the demo business is recorded, so the page that started the job can play it
+ * back afterwards: proof that a real phone call took place. Both ends of that line are machines; the
+ * visitor's own line is not part of it. The audio is fetched from Twilio with this server's credentials,
+ * served only under the page's own feed id, and deleted when the feed expires.
+ */
+const replays = new Map<string, Buffer>();
+const replayKeepMs = (limits.maxSessionMinutes + 30) * 60_000;
+async function keepForReplay(sessionId: string, callSid: string, ws: { on(event: "close", cb: () => void): unknown }, feed: LiveFeed) {
+  try {
+    const recording = await client.calls(callSid).recordings.create({ recordingChannels: "dual" });
+    ws.on("close", async () => {
+      try {
+        // Twilio needs a few seconds after the call to finish the file.
+        for (let tries = 0; tries < 20; tries++) {
+          await new Promise((r) => setTimeout(r, 2000));
+          if ((await client.recordings(recording.sid).fetch()).status === "completed") break;
+        }
+        const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env("TWILIO_ACCOUNT_SID")}/Recordings/${recording.sid}.mp3`, {
+          headers: { Authorization: "Basic " + Buffer.from(`${env("TWILIO_ACCOUNT_SID")}:${authToken}`).toString("base64") },
+        });
+        if (!res.ok) throw new Error(`Twilio answered ${res.status}`);
+        replays.set(sessionId, Buffer.from(await res.arrayBuffer()));
+        feed.push({ type: "recording", url: `/recording/${sessionId}` });
+        setTimeout(() => {
+          replays.delete(sessionId);
+          // With RECORD_CALLS on, recordings are being kept on purpose for testing.
+          if (!recordCalls) client.recordings(recording.sid).remove().catch(() => {});
+        }, replayKeepMs).unref();
+      } catch (e) {
+        console.error(`replay failed: ${(e as Error).message}`);
+      }
+    });
+  } catch (e) {
+    console.error(`recording failed: ${(e as Error).message}`);
+  }
 }
 
 /**
@@ -97,13 +182,14 @@ const fixedRelay = (path: string, language: string, params: Record<string, strin
     // Chinese names only: English words in the hints showed up as stray "Moon" in Mandarin transcripts.
     // Business names, plus the one-word answers that get dropped most often.
     hints: language.startsWith("zh")
-      ? [...dir.flatMap((e) => e.name.match(/[\u3400-\u9fff]+/g) ?? []), "好", "好的", "對", "是", "可以", "沒錯", "不對", "不是", "不用"]
+      ? [...dir.flatMap((e) => e.name.match(/[\u3400-\u9fff]+/g) ?? []), "好", "好的", "對", "是", "可以", "沒錯", "不對", "不是", "不用", "訂位", "訂位完成", "客滿"]
       : [],
   });
 
 const dialer: Dialer = {
   async dial(entry, sessionId) {
     if (!entry.number) throw new Error("no number configured for this business");
+    if (entry.id === "moon_rabbit") deskLanguages.push({ language: entry.language, at: Date.now() });
     await client.calls.create({
       to: entry.number,
       from: interpreterNumber,
@@ -119,17 +205,33 @@ const app = Fastify({ logger: { level: "warn" } });
 await app.register(formbody);
 await app.register(websocket);
 
-app.get("/health", async () => ({ ok: true, sessions: sessions.size, phone: interpreterNumber }));
+app.get("/health", async () => ({ ok: true, sessions: sessions.size, phone: interpreterNumber,
+  customers: CUSTOMERS.map(({ id, title, summary }) => ({ id, title, summary })),
+}));
 
 app.post("/twiml/inbound", async (req, reply) => {
   if (!fromTwilio(req, `${baseUrl}/twiml/inbound`, req.body as Record<string, string>)) return reply.code(403).send();
   reply.type("text/xml");
-  if (!limits.allow()) {
+  // A browser call was counted against its address when it asked for a token. A token is good for
+  // more than one call, so each browser is also counted here; a phone is counted by its number.
+  const from = (req.body as Record<string, string>).From || "anonymous";
+  if (!limits.allow() || !limits.allowSource(from.startsWith("client:") ? from : `tel:${from}`)) {
     return `<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, this demo line is busy right now. Please try again later.</Say><Hangup/></Response>`;
   }
   // The web page sends the language its visitor picked; a phone caller sends none.
-  const lang = (req.body as Record<string, string>).lang;
-  return callerRelay({ role: "caller", sessionId: randomUUID() }, lang && pickable.has(lang) ? lang : undefined);
+  const { lang, other, flow, customer: customerId, view } = { ...phoneChoices, ...(req.body as Record<string, string>) };
+  // The page's feed id doubles as the session id, which is how its call finds its feed.
+  const sessionId = view && live.claim(view) ? view : ((watchPhoneCalls && live.claimLatest()) || randomUUID());
+  const mine = pick(lang);
+  if (flow === "restaurant") {
+    // The visitor plays the restaurant: this call is the business line of a job a simulated customer starts.
+    const desk = mine ?? "en-US";
+    const customer = pick(other) ?? (desk === "zh-TW" ? "en-US" : "zh-TW");
+    choices.set(sessionId, { flow: "restaurant", mine: desk, other: customer, brief: customerBrief(customerId), at: Date.now() });
+    return fixedRelay("/ws/relay", desk, { role: "desk", sessionId, language: desk });
+  }
+  choices.set(sessionId, { flow: "customer", mine, other: pick(other), brief: "", at: Date.now() });
+  return callerRelay({ role: "caller", sessionId }, mine);
 });
 
 app.post<{ Params: { id: string } }>("/twiml/demo/:id", async (req, reply) => {
@@ -137,8 +239,11 @@ app.post<{ Params: { id: string } }>("/twiml/demo/:id", async (req, reply) => {
   if (!entry) return reply.code(404).send();
   if (!fromTwilio(req, `${baseUrl}/twiml/demo/${entry.id}`, req.body as Record<string, string>)) return reply.code(403).send();
   reply.type("text/xml");
+  // Only the assistant rings this line. Anyone else dialing the number would just run up the bill.
+  if ((req.body as Record<string, string>).From !== interpreterNumber) return `<?xml version="1.0" encoding="UTF-8"?><Response><Reject/></Response>`;
   // A different voice from the assistant, so the two are easy to tell apart on the line.
-  return fixedRelay(`/ws/demo/${entry.id}`, entry.language, { role: "demo" }, false, entry.language === "zh-TW" ? "cmn-TW-Wavenet-B" : undefined, false);
+  const language = takeDeskLanguage(entry.language);
+  return fixedRelay(`/ws/demo/${entry.id}`, language, { role: "demo", language }, false, language === "zh-TW" ? "cmn-TW-Wavenet-B" : undefined, false);
 });
 
 // --- Web entrance: the same assistant, reached from a browser instead of a phone number. ---
@@ -155,9 +260,16 @@ app.get("/", async (_req, reply) => reply.type("text/html; charset=utf-8").send(
 app.get("/voice-sdk.js", async (_req, reply) => reply.type("text/javascript").send(voiceSdk));
 
 /** The browser call goes to the TwiML App, whose voice URL is /twiml/inbound: same path as a phone call. */
-app.get("/token", async (_req, reply) => {
+/** The visitor's address as the proxy in front of this server reports it; the socket's address when there is none. */
+function visitor(req: FastifyRequest): string {
+  const header = (name: string) => [req.headers[name]].flat()[0];
+  return header("cf-connecting-ip") ?? header("fly-client-ip") ?? header("x-forwarded-for")?.split(",").pop()?.trim() ?? req.ip;
+}
+
+app.get("/token", async (req, reply) => {
   const { apiKey, apiSecret, appSid } = webCall;
   if (!apiKey || !apiSecret || !appSid) return reply.code(503).send({ error: "Web calling is not set up on this server." });
+  if (!limits.allowSource(`ip:${visitor(req)}`)) return reply.code(429).send({ error: "That's a lot of calls from one place. Please try again in an hour." });
   if (!limits.allow()) return reply.code(429).send({ error: "The demo line is busy right now. Please try again later." });
   const token = new twilio.jwt.AccessToken(env("TWILIO_ACCOUNT_SID"), apiKey, apiSecret, {
     identity: `web-${randomUUID().slice(0, 8)}`,
@@ -165,8 +277,84 @@ app.get("/token", async (_req, reply) => {
     ttl: limits.maxSessionMinutes * 60 + 120,
   });
   token.addGrant(new twilio.jwt.AccessToken.VoiceGrant({ outgoingApplicationSid: appSid, incomingAllow: false }));
-  return { token: token.toJwt() };
+  return { token: token.toJwt(), view: live.open() };
 });
+
+/** The recording of a job's business call, for the page that started it. Byte ranges are honoured because Safari insists on them. */
+app.get<{ Params: { id: string } }>("/recording/:id", async (req, reply) => {
+  const audio = live.get(req.params.id) && replays.get(req.params.id);
+  if (!audio) return reply.code(404).send();
+  reply.header("Content-Type", "audio/mpeg").header("Accept-Ranges", "bytes").header("Cache-Control", "private, no-store");
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
+  if (!range || (!range[1] && !range[2])) return reply.send(audio);
+  const start = range[1] ? Number(range[1]) : Math.max(0, audio.length - Number(range[2]));
+  const end = range[1] && range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1;
+  if (start > end || start >= audio.length) return reply.code(416).header("Content-Range", `bytes */${audio.length}`).send();
+  return reply.code(206).header("Content-Range", `bytes ${start}-${end}/${audio.length}`).send(audio.subarray(start, end + 1));
+});
+
+app.get<{ Params: { id: string } }>("/ws/live/:id", { websocket: true }, (ws, req) => {
+  const feed = live.get(req.params.id);
+  if (!feed) return ws.close(1008, "unknown call");
+  const stop = feed.subscribe((e) => ws.send(JSON.stringify(e)));
+  ws.on("close", stop);
+});
+
+/**
+ * Copies a session's transcript into its feed. Lines on the business line that the caller
+ * cannot read get a translation, and the business call's result is written up when it ends.
+ */
+function watch(feed: LiveFeed, flow: Flow, readerLanguage = "en-US") {
+  const lines: TranscriptEntry[] = [];
+  // The visitor reads their own line as it is; the other line is what needs translating.
+  const theirs = flow === "customer" ? "business" : "caller";
+  let reader = readerLanguage;
+  feed.push({ type: "setup", flow });
+  let business = "the business";
+  const quiet = (what: string) => (e: Error) => console.error(`${what} failed: ${e.message}`);
+  // The agent's words exist as text before they are heard. Each line is shown when it should start
+  // playing, and a line the listener talked over before it started is never shown.
+  const waiting = { caller: new Set<NodeJS.Timeout>(), business: new Set<NodeJS.Timeout>() };
+  const lastShown: { caller?: number; business?: number } = {};
+  const show = (e: TranscriptEntry, side: "caller" | "business") => {
+    const id = feed.nextLineId();
+    if (e.who !== "system") feed.push({ type: "line", id, who: e.who, text: e.text, lang: e.lang });
+    if (e.who.startsWith("agent")) lastShown[side] = id;
+    if (side === theirs && e.lang && !sameLanguage(e.lang, reader)) {
+      translate(llm, e.text, reader, dir.map((d) => d.name))
+        .then((text) => text && feed.push({ type: "translation", id, text }))
+        .catch(quiet("translation"));
+    }
+  };
+  return {
+    onTranscript(e: TranscriptEntry) {
+      lines.push(e);
+      if (e.who === "system") return;
+      if (flow === "customer" && e.who === "caller" && e.lang) reader = e.lang;
+      const side = e.who === "business" || e.who === "agent->business" ? "business" : "caller";
+      if (!e.delayMs) return show(e, side);
+      const timer = setTimeout(() => {
+        waiting[side].delete(timer);
+        show(e, side);
+      }, Math.min(e.delayMs, 30_000));
+      waiting[side].add(timer);
+    },
+    onInterrupted(party: "caller" | "business", heard: string) {
+      for (const timer of waiting[party]) clearTimeout(timer);
+      waiting[party].clear();
+      const id = lastShown[party];
+      if (id) feed.push({ type: "cut", id, heard });
+    },
+    onStatus(status: SessionStatus) {
+      if (status.business) business = status.business.name;
+      feed.push({ type: "status", ...status });
+      if (status.state !== "business_ended") return;
+      summarize(llm, business, [...lines], reader)
+        .then((result) => result && feed.push({ type: "result", ...result }))
+        .catch(quiet("summary"));
+    },
+  };
+}
 
 /** The outbound call ended without ever reaching our WebSocket (busy, no answer, failed). */
 app.post<{ Params: { id: string } }>("/status/:id", async (req, reply) => {
@@ -185,28 +373,90 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
     if (msg.type !== "setup") return leg?.receive(msg);
     const { role, sessionId, language } = msg.customParameters ?? {};
     if (!sessionId) return ws.close(1008, "no session");
-    record(msg.callSid);
+    // The business line gets its own recording below, one the page can play back.
+    if (role !== "business") record(msg.callSid);
+    if (role === "desk") {
+      const choice = takeChoice(sessionId);
+      if (!choice || !language) return ws.close(1008, "unknown session");
+      const desk = (leg = new RelayLeg("business", ws, [language]));
+      desk.pauseMs = humanDeskPauseMs;
+      const place = hostedDirectory(language);
+      const customerLanguage = choice.other ?? "zh-TW";
+      const feed = live.get(sessionId);
+      const watcher = feed && watch(feed, "restaurant", language);
+      const log = `logs/${sessionId}.jsonl`;
+      let rung = false;
+      const session = new InterpreterSession({
+        id: sessionId,
+        llm,
+        system: interpreterPrompt(place),
+        directory: place,
+        // Nothing to dial: the visitor is already on the line, waiting for it to ring.
+        dialer: {
+          async dial() {
+            rung = true;
+            session.businessConnected(desk);
+          },
+        },
+        settleMs: 120,
+        silenceMs: 25_000,
+        callerLanguage: customerLanguage,
+        onTranscript: (e) => {
+          appendFileSync(log, JSON.stringify(e) + "\n");
+          watcher?.onTranscript(e);
+        },
+        onStatus: (s) => watcher?.onStatus(s),
+      onInterrupted: (party, heard) => watcher?.onInterrupted(party, heard),
+        onEnded: () => {
+          clearTimeout(cutoff);
+          limits.end(sessionId);
+          sessions.delete(sessionId);
+          desk.hangup();
+        },
+      });
+      const cutoff = setTimeout(() => session.finish("time limit reached"), limits.maxSessionMinutes * 60_000);
+      // If the visitor leaves before their phone has rung, there is nobody to call.
+      ws.on("close", () => {
+        if (!rung) session.finish("visitor left");
+      });
+      sessions.set(sessionId, session);
+      limits.begin(sessionId);
+      session.start(new SimulatedCaller(llm, customerPrompt(customerLanguage, choice.brief, place[0]!.name), customerLanguage));
+      return;
+    }
     if (role === "business") {
       const session = sessions.get(sessionId);
       if (!session) return ws.close(1008, "unknown session");
       leg = new RelayLeg("business", ws, language ? [language] : []);
       leg.pauseMs = businessPauseMs;
       session.businessConnected(leg);
+      const feed = live.get(sessionId);
+      if (feed) void keepForReplay(sessionId, msg.callSid, ws, feed);
       return;
     }
     leg = new RelayLeg("caller", ws, language ? [language] : callerLanguages);
     const log = `logs/${sessionId}.jsonl`;
+    const feed = live.get(sessionId);
+    const watcher = feed && watch(feed, "customer", language);
+    // The page can ask for the demo restaurant to answer in another language.
+    const other = takeChoice(sessionId)?.other;
+    const places = other ? directory(undefined, other) : dir;
     const session = new InterpreterSession({
       id: sessionId,
       llm,
-      system: interpreterPrompt(dir),
-      directory: dir,
+      system: interpreterPrompt(places),
+      directory: places,
       dialer,
       settleMs: 120,
       // Long enough for the other side to hear the question and say a full answer.
       silenceMs: 25_000,
       callerLanguage: language,
-      onTranscript: (e) => appendFileSync(log, JSON.stringify(e) + "\n"),
+      onTranscript: (e) => {
+        appendFileSync(log, JSON.stringify(e) + "\n");
+        watcher?.onTranscript(e);
+      },
+      onStatus: (s) => watcher?.onStatus(s),
+      onInterrupted: (party, heard) => watcher?.onInterrupted(party, heard),
       onEnded: () => {
         clearTimeout(cutoff);
         limits.end(sessionId);
@@ -224,9 +474,9 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
 app.get<{ Params: { id: string } }>("/ws/demo/:id", { websocket: true }, (ws, req) => {
   const id = req.params.id;
   if (!fromTwilio(req, `${wsBase}/ws/demo/${id}`)) return ws.close(1008, "bad signature");
-  const agent = new SoloAgent(llm, businessPrompt(id));
-  const leg = new RelayLeg("business", ws, dir.filter((e) => e.id === id).map((e) => e.language));
-  leg.pauseMs = businessPauseMs;
+  let agent!: SoloAgent;
+  let leg!: RelayLeg;
+  let language = dir.find((e) => e.id === id)?.language ?? "en-US";
   let abort: AbortController | undefined;
   let queue: Promise<void> = Promise.resolve();
   const respond = (heard: string) => {
@@ -245,7 +495,7 @@ app.get<{ Params: { id: string } }>("/ws/demo/:id", { websocket: true }, (ws, re
           sent = Math.max(sent, safe.length);
         }
       } catch {
-        if (!mine.signal.aborted) leg.say(id === "moon_rabbit" ? "不好意思，可以再說一次嗎？" : "Sorry, could you repeat that?");
+        if (!mine.signal.aborted) leg.say(language.startsWith("zh") ? "不好意思，可以再說一次嗎？" : language.startsWith("es") ? "Perdone, ¿me lo repite?" : "Sorry, could you repeat that?");
       }
       leg.endUtterance();
       console.log(`[demo ${id}] said: ${text.trim()}`);
@@ -254,16 +504,20 @@ app.get<{ Params: { id: string } }>("/ws/demo/:id", { websocket: true }, (ws, re
       if (text.includes("[hangup]")) setTimeout(() => leg.hangup(), 4000);
     });
   };
-  leg.attach({
-    onPrompt: (text) => respond(text),
-    onInterrupt: () => abort?.abort(),
-    onDigit: () => {},
-    onClosed: () => abort?.abort(),
-  });
   ws.on("message", (data) => {
     const msg = JSON.parse(String(data)) as RelayInbound;
-    if (msg.type === "setup") respond("[The phone rings and you pick up.]");
-    else leg.receive(msg);
+    if (msg.type !== "setup") return leg?.receive(msg);
+    language = msg.customParameters?.language ?? language;
+    agent = new SoloAgent(llm, businessPrompt(id, language));
+    leg = new RelayLeg("business", ws, [language]);
+    leg.pauseMs = businessPauseMs;
+    leg.attach({
+      onPrompt: (text) => respond(text),
+      onInterrupt: () => abort?.abort(),
+      onDigit: () => {},
+      onClosed: () => abort?.abort(),
+    });
+    respond("[The phone rings and you pick up.]");
   });
 });
 

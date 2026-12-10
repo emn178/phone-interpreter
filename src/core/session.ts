@@ -6,6 +6,16 @@ export interface TranscriptEntry {
   at: number;
   who: "caller" | "business" | "agent->caller" | "agent->business" | "system";
   text: string;
+  /** The language the words were spoken in, for speech entries. */
+  lang?: string;
+  /** For the agent's words: how long until they start playing, when earlier words are still being spoken. */
+  delayMs?: number;
+}
+
+/** Where the job stands, for anything that shows the call as it happens. */
+export interface SessionStatus {
+  state: "dialing" | "connected" | "business_failed" | "business_ended" | "ended";
+  business?: { id: string; name: string };
 }
 
 export interface SessionOptions {
@@ -15,6 +25,9 @@ export interface SessionOptions {
   directory: DirectoryEntry[];
   dialer: Dialer;
   onTranscript?: (entry: TranscriptEntry) => void;
+  onStatus?: (status: SessionStatus) => void;
+  /** Someone talked over the agent. `heard` is how much of its words reached them; the rest was never played. */
+  onInterrupted?: (party: Party, heard: string) => void;
   onEnded?: (reason: string) => void;
   /** How long to wait for more input before answering, so events that arrive together are answered together. */
   settleMs?: number;
@@ -55,6 +68,8 @@ export class InterpreterSession {
   private interruptTimer?: NodeJS.Timeout;
   /** Silence notices sent since someone last spoke. */
   private nudges = 0;
+  /** For the utterance being written to each line: how long until it starts playing. */
+  private startsIn: Partial<Record<Party, number>> = {};
 
   constructor(private readonly opts: SessionOptions) {
     this.id = opts.id;
@@ -84,12 +99,14 @@ export class InterpreterSession {
   businessConnected(leg: CallLeg): void {
     this.dialing = false;
     this.attach(leg);
+    this.status("connected");
     const name = this.business ? ` to ${this.business.name}` : "";
     this.event(`[system] The line${name} is connected. Wait for them to speak first if they have not yet.`, false);
   }
 
   businessFailed(reason: string): void {
     this.dialing = false;
+    this.status("business_failed");
     this.event(`[system] The call to the business did not connect (${reason}).`);
   }
 
@@ -98,11 +115,13 @@ export class InterpreterSession {
     this.legs[who] = leg;
     leg.attach({
       onPrompt: (text, lang) => {
+        // A line can stay open for a moment after the job is over; what is said then belongs to nobody.
+        if (this.ended) return;
         this.nudges = 0;
         clearTimeout(this.interruptTimer);
         if (who === "caller" && lang) this.callerLang = lang;
         const code = who === "caller" ? this.callerLang : (lang ?? this.businessLang);
-        this.log(who, text);
+        this.log(who, text, code);
         // A bare "okay" from the business is usually the start of a longer sentence that
         // the recogniser split at a pause. Give the rest a moment to arrive before answering.
         const opener = who === "business" && /^(好的?|嗯+|喔|是的?|對|可以|ok(ay)?|yes|yeah|sure|right|sí|vale)$/i.test(text.replace(/[\s，。,.!?！？]/g, ""));
@@ -110,6 +129,7 @@ export class InterpreterSession {
       },
       onInterrupt: (heard) => {
         this.log("system", `${who} interrupted`);
+        this.opts.onInterrupted?.(who, heard);
         // Stop producing words nobody will hear. What they said arrives next as speech.
         this.abort?.abort();
         this.event(`[system] The ${who} started talking over you. They heard only: "${heard}"`, false);
@@ -117,7 +137,7 @@ export class InterpreterSession {
         // to outlast a long sentence, or the agent asks "say again?" while the person is still talking.
         clearTimeout(this.interruptTimer);
         this.interruptTimer = setTimeout(() => {
-          this.event(`[system] The ${who} cut in but nothing they said was caught. Ask them, in a few words, to say it again.`);
+          this.event(`[system] The ${who} cut in but nothing they said was caught. Ask them, in a few words, to say it again.`, true, undefined, false);
         }, this.opts.interruptGraceMs ?? 15_000);
       },
       onDigit: (digit) => {
@@ -126,7 +146,9 @@ export class InterpreterSession {
         this.event(`[system] The ${who} pressed ${digit}.`);
       },
       onClosed: (reason) => {
+        const held = this.legs[who] !== undefined;
         delete this.legs[who];
+        if (who === "business" && held) this.status("business_ended");
         if (this.ended) return;
         if (who === "caller") {
           this.log("system", `caller left (${reason})`);
@@ -138,17 +160,25 @@ export class InterpreterSession {
           }
         } else {
           this.log("system", `business left (${reason})`);
-          this.event("[system] The business has hung up.");
+          // Not worth cutting the agent off mid-sentence: it is usually telling the caller the result.
+          this.event("[system] The business has hung up.", true, undefined, false);
         }
       },
     });
   }
 
-  /** Queue something the agent should know. `reply` false means: tell it, but wait for speech before answering. */
-  private event(line: string, reply = true, waitMs?: number): void {
+  /**
+   * Queue something the agent should know. `reply` false means: tell it, but wait for speech before answering.
+   * `urgent` false means: answer it, but after the reply being written now, not instead of it.
+   */
+  private event(line: string, reply = true, waitMs?: number, urgent = true): void {
     if (this.ended) return;
     this.pending.push(line);
     if (!reply) return;
+    if (!urgent && this.running) {
+      this.wake = true;
+      return;
+    }
     // Someone spoke while the agent was mid-reply: stop and listen.
     this.wake = true;
     this.abort?.abort();
@@ -190,7 +220,8 @@ export class InterpreterSession {
     // With only the caller on the line, speak up only if the agent's last words went unanswered:
     // a short "yes" is the answer speech recognition most often misses.
     if (onBusiness ? this.nudges >= 3 : this.nudges >= 2 || !spokenChars) return;
-    const playback = Math.min(25_000, spokenChars * 240);
+    // What the caller still has to listen to, counting earlier replies that are queued up behind each other.
+    const playback = onBusiness ? Math.min(25_000, spokenChars * 240) : (this.legs.caller?.pendingMs?.() ?? 0);
     this.silenceTimer = setTimeout(() => {
       if (this.running || this.ended) return;
       this.nudges++;
@@ -198,6 +229,9 @@ export class InterpreterSession {
         onBusiness
           ? `[system] ${this.dialing ? "The business has not picked up yet" : "Nobody has spoken"} for a while (notice ${this.nudges} of 3).`
           : `[system] The caller has not answered what you last said (notice ${this.nudges} of 2). They may have answered and not been heard.`,
+        true,
+        undefined,
+        false,
       );
     }, (onBusiness ? ms : this.opts.callerSilenceMs ?? 5000) + playback);
   }
@@ -227,7 +261,12 @@ export class InterpreterSession {
     parser.end();
     if (raw.trim()) {
       this.history.push({ role: "assistant", content: raw.trim() });
-      if (abort.signal.aborted) this.pending.unshift("[system] Your last reply was cut off because someone spoke.");
+      if (abort.signal.aborted) {
+        this.pending.unshift(
+          "[system] Your last reply was cut short by new input. The words you had already written were still spoken to whoever they were for, " +
+            "unless a message says that person talked over you. Do not say them again: carry on from where you stopped, and only if it still needs saying.",
+        );
+      }
     }
     // Actions run after the words, so "calling now" is said before the line rings.
     if (!abort.signal.aborted) for (const a of actions) await this.act(a.name, a.arg);
@@ -241,12 +280,18 @@ export class InterpreterSession {
     const leg = this.legs[d.to];
     if (!leg) return; // nobody on that line; the words are dropped
     if (d.type === "say") {
+      if (!spoken[d.to]) this.startsIn[d.to] = leg.pendingMs?.() ?? 0;
       spoken[d.to] = (spoken[d.to] ?? "") + d.text;
       this.lastSpokenChars += d.text.length;
       leg.say(d.text, d.to === "caller" ? this.callerLang : this.businessLang);
     } else {
       leg.endUtterance();
-      this.log(d.to === "caller" ? "agent->caller" : "agent->business", (spoken[d.to] ?? "").trim());
+      this.log(
+        d.to === "caller" ? "agent->caller" : "agent->business",
+        (spoken[d.to] ?? "").trim(),
+        d.to === "caller" ? this.callerLang : this.businessLang,
+        this.startsIn[d.to],
+      );
       spoken[d.to] = "";
     }
   }
@@ -260,6 +305,7 @@ export class InterpreterSession {
         if (this.legs.business || this.dialing) return this.event("[system] A business call is already in progress.", false);
         this.dialing = true;
         this.business = entry;
+        this.status("dialing");
         try {
           await this.opts.dialer.dial(entry, this.id);
         } catch (err) {
@@ -271,8 +317,11 @@ export class InterpreterSession {
         if (/^[0-9*#w]+$/.test(arg)) this.legs.business?.sendDigits(arg);
         return;
       case "hangup_business":
-        this.legs.business?.hangup();
-        delete this.legs.business;
+        if (this.legs.business) {
+          this.legs.business.hangup();
+          delete this.legs.business;
+          this.status("business_ended");
+        }
         return;
       case "end":
         return this.finish("agent ended the call");
@@ -296,10 +345,12 @@ export class InterpreterSession {
     clearTimeout(this.silenceTimer);
     clearTimeout(this.interruptTimer);
     this.abort?.abort();
+    if (this.legs.business) this.status("business_ended");
     this.legs.business?.hangup();
     this.legs.caller?.hangup();
     this.legs = {};
     this.log("system", `session ended: ${reason}`);
+    this.status("ended");
     this.opts.onEnded?.(reason);
     this.idleWaiters.splice(0).forEach((w) => w());
   }
@@ -310,7 +361,12 @@ export class InterpreterSession {
     return new Promise((resolve) => this.idleWaiters.push(resolve));
   }
 
-  private log(who: TranscriptEntry["who"], text: string): void {
-    if (text) this.opts.onTranscript?.({ at: Date.now(), who, text });
+  private log(who: TranscriptEntry["who"], text: string, lang?: string, delayMs = 0): void {
+    if (text) this.opts.onTranscript?.({ at: Date.now(), who, text, ...(lang ? { lang } : {}), ...(delayMs > 0 ? { delayMs: Math.round(delayMs) } : {}) });
+  }
+
+  private status(state: SessionStatus["state"]): void {
+    const b = this.business;
+    this.opts.onStatus?.({ state, ...(b ? { business: { id: b.id, name: b.name } } : {}) });
   }
 }

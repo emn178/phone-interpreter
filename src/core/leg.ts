@@ -23,6 +23,8 @@ export interface CallLeg {
   /** Press keys on the line, for phone menus. */
   sendDigits(digits: string): void;
   hangup(): void;
+  /** How long, by estimate, until the words already handed over have finished playing. Absent on a line with no audio. */
+  pendingMs?(): number;
 }
 
 export interface DirectoryEntry {
