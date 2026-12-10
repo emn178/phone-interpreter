@@ -59,6 +59,9 @@
   button:focus-visible { outline: 3px solid var(--fg); outline-offset: 3px; }
   .go { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem; margin: 0 0 .8rem; }
   #status { margin: 0; min-height: 1.6em; }
+  #gate input { font: inherit; padding: .45rem .6rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--card); color: var(--fg); min-width: 12rem; }
+  #gate .pick { align-items: end; }
+  #gate-status { margin: 0; min-height: 1.6em; }
   .dial { font-size: clamp(1.6rem, 5vw, 2.3rem); font-weight: 700; letter-spacing: .01em; margin: 0 0 .7rem; }
   .dial a { color: var(--fg); text-decoration-color: var(--accent); text-underline-offset: .2em; }
   ul.plain { padding-left: 1.2rem; margin: 0 0 1rem; }
@@ -181,6 +184,16 @@
   <section class="stage">
     <span class="num">3</span>
     <h2 id="go-title">Choose the languages and start</h2>
+    <form id="gate" hidden>
+      <p>Calls from this page use real phone credit, so starting one needs an access code. Judges: it is in the testing instructions of the submission.</p>
+      <p class="pick">
+        <label>Access code
+          <input id="code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        </label>
+        <button type="submit" id="unlock">Unlock</button>
+      </p>
+      <p id="gate-status" role="status" aria-live="polite"></p>
+    </form>
     <div id="web-panel">
       <p class="pick">
         <label>I'll speak
@@ -259,6 +272,10 @@
   const status = $("status");
   let call = null;
   let phone = "";
+  // Set when the server wants an access code that this browser has not given, or got wrong.
+  let locked = false;
+  const savedCode = () => { try { return localStorage.getItem("access-code") || ""; } catch { return ""; } };
+  const withCode = () => (savedCode() ? { headers: { "X-Access-Code": savedCode() } } : {});
   if ((navigator.language || "").startsWith("zh")) picker.value = "zh-TW";
   else if ((navigator.language || "").startsWith("es")) picker.value = "es-US";
 
@@ -283,9 +300,10 @@
     // A phone cannot be rung from here, so the restaurant side is browser only.
     $("via-phone").hidden = hosting || !phone;
     if (hosting) document.querySelector("input[name=via][value=web]").checked = true;
-    $("web-panel").hidden = byPhone;
-    $("phone-panel").hidden = !byPhone;
-    $("go-title").textContent = byPhone ? "Call this number" : hosting ? "Choose the languages and open your line" : "Choose the languages and start";
+    $("gate").hidden = !locked;
+    $("web-panel").hidden = byPhone || locked;
+    $("phone-panel").hidden = !byPhone || locked;
+    $("go-title").textContent = locked ? "Enter the access code" : byPhone ? "Call this number" : hosting ? "Choose the languages and open your line" : "Choose the languages and start";
     $("other-label").textContent = hosting ? "The customer speaks" : "The restaurant speaks";
     $("brief-box").hidden = !hosting;
     $("hint").textContent = hosting
@@ -560,8 +578,10 @@
     starting = true;
     set("busy", "Connecting…", "");
     try {
-      const res = await fetch("/token");
+      const res = await fetch("/token", withCode());
       const body = await res.json();
+      // The code was changed, or this browser's copy is stale: ask again.
+      if (res.status === 401) { locked = true; arrange(); }
       if (!res.ok) throw new Error(body.error || "Could not start the call.");
       const device = new Twilio.Device(body.token);
       // A device error while a call is up is not the end of the call; the call reports its own.
@@ -592,7 +612,37 @@
   button.addEventListener("click", () => (call ? call.disconnect() : start()));
   arrange();
 
-  fetch("/health").then((r) => r.json()).then((h) => {
+  $("gate").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const code = $("code").value.trim();
+    if (!code) return;
+    $("unlock").disabled = true;
+    $("gate-status").textContent = "";
+    try {
+      const h = await (await fetch("/health", { headers: { "X-Access-Code": code } })).json();
+      if (h.access === "ok") {
+        try { localStorage.setItem("access-code", code); } catch {}
+        $("code").value = "";
+        ready(h);
+      } else {
+        $("gate-status").textContent = h.access === "blocked" ? "Too many wrong codes from here. Please try again in an hour." : "That code is not right.";
+      }
+    } catch {
+      $("gate-status").textContent = "Could not reach the server. Please try again.";
+    }
+    $("unlock").disabled = false;
+  });
+
+  function ready(h) {
+    locked = Boolean(h.locked) && h.access !== "ok";
+    phone = h.phone || "";
+    const us = phone.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
+    $("tel").href = phone ? "tel:" + phone : "";
+    $("tel").textContent = us ? `+1 (${us[1]}) ${us[2]}-${us[3]}` : phone;
+    arrange();
+  }
+
+  fetch("/health", withCode()).then((r) => r.json()).then((h) => {
     $("customers").replaceChildren(...(h.customers || []).map((c, i) => {
       const input = el("input");
       Object.assign(input, { type: "radio", name: "customer", value: c.id, checked: i === 0 });
@@ -600,12 +650,7 @@
       label.append(input, el("span", "", c.title), el("small", "", c.summary));
       return label;
     }));
-    if (!h.phone) return;
-    phone = h.phone;
-    const us = phone.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
-    $("tel").href = "tel:" + phone;
-    $("tel").textContent = us ? `+1 (${us[1]}) ${us[2]}-${us[3]}` : phone;
-    arrange();
+    ready(h);
   }).catch(() => {});
 </script>
 </body>

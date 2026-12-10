@@ -24,6 +24,7 @@ import { sameLanguage, summarize, translate } from "../core/notes.ts";
 import { businessPrompt, customerBrief, customerPrompt, CUSTOMERS, interpreterPrompt } from "../core/prompts.ts";
 import { InterpreterSession, type SessionStatus, type TranscriptEntry } from "../core/session.ts";
 import { SoloAgent } from "../core/solo.ts";
+import { AccessGate } from "./access.ts";
 import { UsageLimits } from "./limits.ts";
 import { LiveHub, type Flow, type LiveFeed } from "./live.ts";
 import { RelayLeg, type RelayInbound } from "./relayLeg.ts";
@@ -42,7 +43,9 @@ const interpreterNumber = env("TWILIO_INTERPRETER_NUMBER");
 const client = twilio(env("TWILIO_ACCOUNT_SID"), authToken);
 const llm = new ClaudeLlm();
 const dir = directory();
+const clientIpHeader = process.env.CLIENT_IP_HEADER?.toLowerCase();
 const limits = new UsageLimits();
+const gate = new AccessGate();
 const sessions = new Map<string, InterpreterSession>();
 /** Feeds stay readable for a while after the call, so the page keeps its result. */
 const live = new LiveHub((limits.maxSessionMinutes + 30) * 60_000);
@@ -260,9 +263,21 @@ const app = Fastify({ logger: { level: "warn" } });
 await app.register(formbody);
 await app.register(websocket);
 
-app.get("/health", async () => ({ ok: true, sessions: sessions.size, phone: interpreterNumber,
-  customers: CUSTOMERS.map(({ id, title, summary }) => ({ id, title, summary })),
-}));
+/** The code the page sends along, in a header so that it never ends up in a URL or a log of URLs. */
+const admit = (req: FastifyRequest) => gate.check([req.headers["x-access-code"]].flat()[0], `ip:${visitor(req)}`);
+
+// With an access code set, the phone number is part of what the code unlocks.
+app.get("/health", async (req) => {
+  const access = admit(req);
+  return {
+    ok: true,
+    sessions: sessions.size,
+    locked: gate.locked,
+    access,
+    ...(access === "ok" ? { phone: interpreterNumber } : {}),
+    customers: CUSTOMERS.map(({ id, title, summary }) => ({ id, title, summary })),
+  };
+});
 
 app.post("/twiml/inbound", async (req, reply) => {
   const body = (req.body ?? {}) as Record<string, string>;
@@ -323,7 +338,6 @@ app.get("/voice-sdk.js", async (_req, reply) => reply.type("text/javascript").se
  * CLIENT_IP_HEADER names the header that the proxy in front of this server sets itself
  * (cf-connecting-ip behind Cloudflare, fly-client-ip on Fly). With none named, it is the socket's address.
  */
-const clientIpHeader = process.env.CLIENT_IP_HEADER?.toLowerCase();
 function visitor(req: FastifyRequest): string {
   const value = clientIpHeader ? [req.headers[clientIpHeader]].flat()[0] : undefined;
   return value?.split(",").pop()?.trim() || req.ip;
@@ -335,6 +349,9 @@ const tokenSources = new Map<string, { source: string; at: number }>();
 app.get("/token", async (req, reply) => {
   const { apiKey, apiSecret, appSid } = webCall;
   if (!apiKey || !apiSecret || !appSid) return reply.code(503).send({ error: "Web calling is not set up on this server." });
+  const access = admit(req);
+  if (access === "blocked") return reply.code(429).send({ error: "Too many wrong codes from here. Please try again in an hour." });
+  if (access !== "ok") return reply.code(401).send({ error: "That access code is not right.", locked: true });
   if (!limits.allow()) return reply.code(429).send({ error: "The demo line is busy right now. Please try again later." });
   const source = `ip:${visitor(req)}`;
   // Calls are counted when they are placed. This only stops one address from collecting tokens (and feeds) without end.
