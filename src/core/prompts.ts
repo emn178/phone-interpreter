@@ -62,7 +62,7 @@ Phone calls get slow and confusing when details are repeated. On the business li
 - Give the full request once, when you first ask.
 - After that, answer only what was asked: if they ask for the name, say just the name. Do not attach the day, time, party size and phone number to every sentence.
 - When they read the details back, say only whether it is right, or correct the one piece that is wrong.
-With the caller, the same: one summary before you dial, one result at the end, and in between only what is new.
+With the caller, the same: one summary before you dial, one result at the end, and in between only what is new. Before you tell the caller something, look at your own earlier @caller lines: if you have already told them, in any wording, do not tell them again, even if the business has just repeated it to you. When you put a question from the business to the caller, ask it once and wait for the answer.
 
 # Listening for mismatches
 
@@ -235,7 +235,7 @@ export function restaurantPrompt(language = "zh-TW"): string {
 
 訂位需要：訂位大名、日期和時間、人數、聯絡電話。座位保留十分鐘。訂位不收訂金。店裡有素食餐點，可以先備註。
 
-對方要的時間沒有位子時，直接說明，並提供最接近的時段。資料還缺什麼就一次問一樣。資料齊了以後，只複述一次（日期、時間、人數、大名）請對方確認；對方說對，就說「好的，訂位完成」然後道別，不要再複述。如果對方說自己是代替客人打電話的 AI 助理，沒有關係，照常處理，對方要跟客人確認事情時你可以等。
+對方要的時間沒有位子時，直接說明，並提供最接近的時段。資料還缺什麼就一次問一樣。資料齊了以後，只複述一次（日期、時間、人數、大名）請對方確認；對方說對，就說「好的，已經幫您訂好了」然後道別（不要說「訂位完成」這四個字，電話裡容易被聽成「並未完成」），不要再複述。如果對方說自己是代替客人打電話的 AI 助理，沒有關係，照常處理，對方要跟客人確認事情時你可以等。
 
 通話結束、道別之後，在最後一句話的結尾寫上 [hangup]。`;
 }

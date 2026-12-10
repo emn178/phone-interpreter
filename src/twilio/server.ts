@@ -11,7 +11,7 @@
  */
 import "dotenv/config";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import formbody from "@fastify/formbody";
 import websocket from "@fastify/websocket";
 import Fastify, { type FastifyRequest } from "fastify";
@@ -58,6 +58,36 @@ const phoneChoices = Object.fromEntries(new URLSearchParams(process.env.PHONE_CH
 
 mkdirSync("logs", { recursive: true });
 
+/** Call logs are for fixing problems, not for keeping: each is deleted after a few days. */
+const logKeepMs = Number(process.env.LOG_KEEP_DAYS ?? 7) * 86_400_000;
+function pruneLogs() {
+  try {
+    for (const name of readdirSync("logs")) {
+      if (name.endsWith(".jsonl") && Date.now() - statSync(`logs/${name}`).mtimeMs > logKeepMs) unlinkSync(`logs/${name}`);
+    }
+  } catch (e) {
+    console.error(`log cleanup failed: ${(e as Error).message}`);
+  }
+}
+pruneLogs();
+setInterval(pruneLogs, 3_600_000).unref();
+/** A full disk must not take a call down with it. */
+function logLine(file: string, entry: unknown) {
+  try {
+    appendFileSync(file, JSON.stringify(entry) + "\n");
+  } catch (e) {
+    console.error(`log write failed: ${(e as Error).message}`);
+  }
+}
+/** One bad frame, or one bug in handling it, must not end every call in progress. */
+const guarded = (handle: (msg: RelayInbound) => void) => (data: unknown) => {
+  try {
+    handle(JSON.parse(String(data)) as RelayInbound);
+  } catch (e) {
+    console.error(`relay message failed: ${(e as Error).message}`);
+  }
+};
+
 /** Twilio signs every request with the account's auth token; reject anything else. */
 function fromTwilio(req: FastifyRequest, url: string, params: Record<string, string> = {}): boolean {
   const signature = req.headers["x-twilio-signature"];
@@ -92,10 +122,12 @@ const takeChoice = (sessionId: string): Choice | undefined => {
  * The demo restaurant answers in whatever language the session that is ringing it asked for.
  * The outbound call cannot carry that to the restaurant's number, so it is left here just before dialing.
  */
-const deskLanguages: Array<{ language: string; at: number }> = [];
-const takeDeskLanguage = (fallback: string): string => {
-  while (deskLanguages.length && Date.now() - deskLanguages[0]!.at > 60_000) deskLanguages.shift();
-  return deskLanguages.shift()?.language ?? fallback;
+const deskLanguages = new Map<string, Array<{ language: string; at: number }>>();
+const takeDeskLanguage = (id: string, fallback: string): string => {
+  // Kept per business, so a call to one demo business cannot take the language meant for another.
+  const waiting = deskLanguages.get(id) ?? [];
+  while (waiting.length && Date.now() - waiting[0]!.at > 60_000) waiting.shift();
+  return waiting.shift()?.language ?? fallback;
 };
 /** A person answering takes shorter breaths between sentences than the scripted desk. */
 const humanDeskPauseMs = Number(process.env.HUMAN_DESK_PAUSE_MS ?? 1200);
@@ -126,32 +158,36 @@ function record(callSid: string) {
 const replays = new Map<string, Buffer>();
 const replayKeepMs = (limits.maxSessionMinutes + 30) * 60_000;
 async function keepForReplay(sessionId: string, callSid: string, ws: { on(event: "close", cb: () => void): unknown }, feed: LiveFeed) {
+  // Listen before anything is awaited: a very short call can end while the recording is being set up.
+  const ended = new Promise<void>((done) => ws.on("close", () => done()));
+  let recordingSid: string | undefined;
   try {
-    const recording = await client.calls(callSid).recordings.create({ recordingChannels: "dual" });
-    ws.on("close", async () => {
-      try {
-        // Twilio needs a few seconds after the call to finish the file.
-        for (let tries = 0; tries < 20; tries++) {
-          await new Promise((r) => setTimeout(r, 2000));
-          if ((await client.recordings(recording.sid).fetch()).status === "completed") break;
-        }
-        const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env("TWILIO_ACCOUNT_SID")}/Recordings/${recording.sid}.mp3`, {
-          headers: { Authorization: "Basic " + Buffer.from(`${env("TWILIO_ACCOUNT_SID")}:${authToken}`).toString("base64") },
-        });
-        if (!res.ok) throw new Error(`Twilio answered ${res.status}`);
-        replays.set(sessionId, Buffer.from(await res.arrayBuffer()));
-        feed.push({ type: "recording", url: `/recording/${sessionId}` });
-        setTimeout(() => {
-          replays.delete(sessionId);
-          // With RECORD_CALLS on, recordings are being kept on purpose for testing.
-          if (!recordCalls) client.recordings(recording.sid).remove().catch(() => {});
-        }, replayKeepMs).unref();
-      } catch (e) {
-        console.error(`replay failed: ${(e as Error).message}`);
-      }
+    recordingSid = (await client.calls(callSid).recordings.create({ recordingChannels: "dual" })).sid;
+    await ended;
+    // Twilio needs a few seconds after the call to finish the file.
+    for (let tries = 0; tries < 20; tries++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      if ((await client.recordings(recordingSid).fetch()).status === "completed") break;
+    }
+    const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env("TWILIO_ACCOUNT_SID")}/Recordings/${recordingSid}.mp3`, {
+      headers: { Authorization: "Basic " + Buffer.from(`${env("TWILIO_ACCOUNT_SID")}:${authToken}`).toString("base64") },
     });
+    if (!res.ok) throw new Error(`Twilio answered ${res.status}`);
+    const audio = Buffer.from(await res.arrayBuffer());
+    replays.set(sessionId, audio);
+    feed.push({ type: "recording", url: `/recording/${sessionId}` });
+    setTimeout(() => {
+      // A later call in the same job may have put its own recording here; that one has its own timer.
+      if (replays.get(sessionId) === audio) replays.delete(sessionId);
+    }, replayKeepMs).unref();
   } catch (e) {
-    console.error(`recording failed: ${(e as Error).message}`);
+    console.error(`replay failed: ${(e as Error).message}`);
+  } finally {
+    // Our copy is in memory by now, or we gave up: either way Twilio's copy goes at once, so a restart
+    // cannot leave it behind. With RECORD_CALLS on, recordings are being kept on purpose for testing.
+    if (recordingSid && !recordCalls) {
+      client.recordings(recordingSid).remove().catch((e: Error) => console.error(`recording not deleted (${recordingSid}): ${e.message}`));
+    }
   }
 }
 
@@ -186,18 +222,37 @@ const fixedRelay = (path: string, language: string, params: Record<string, strin
       : [],
   });
 
+/** The outbound call each job has ringing, so it can be stopped if the job ends first. */
+const ringing = new Map<string, string>();
 const dialer: Dialer = {
+  cancel(sessionId) {
+    const sid = ringing.get(sessionId);
+    ringing.delete(sessionId);
+    if (sid) client.calls(sid).update({ status: "completed" }).catch((e: Error) => console.error(`could not stop a ringing call: ${e.message}`));
+  },
   async dial(entry, sessionId) {
     if (!entry.number) throw new Error("no number configured for this business");
-    if (entry.id === "moon_rabbit") deskLanguages.push({ language: entry.language, at: Date.now() });
-    await client.calls.create({
-      to: entry.number,
-      from: interpreterNumber,
-      twiml: fixedRelay("/ws/relay", entry.language, { role: "business", sessionId, language: entry.language }, true),
-      timeLimit: limits.maxSessionMinutes * 60,
-      statusCallback: `${baseUrl}/status/${sessionId}`,
-      statusCallbackEvent: ["completed"],
-    });
+    const note = { language: entry.language, at: Date.now() };
+    const waiting = deskLanguages.get(entry.id) ?? [];
+    deskLanguages.set(entry.id, waiting);
+    if (entry.id === "moon_rabbit") waiting.push(note);
+    try {
+      const placed = await client.calls.create({
+        to: entry.number,
+        from: interpreterNumber,
+        twiml: fixedRelay("/ws/relay", entry.language, { role: "business", sessionId, language: entry.language }, true),
+        timeLimit: limits.maxSessionMinutes * 60,
+        statusCallback: `${baseUrl}/status/${sessionId}`,
+        statusCallbackEvent: ["completed"],
+      });
+      // The job may have ended while Twilio was placing the call.
+      if (sessions.has(sessionId)) ringing.set(sessionId, placed.sid);
+      else void client.calls(placed.sid).update({ status: "completed" }).catch(() => {});
+    } catch (e) {
+      // No call is coming to pick this up; left here, the next call would answer in the wrong language.
+      if (waiting.includes(note)) waiting.splice(waiting.indexOf(note), 1);
+      throw e;
+    }
   },
 };
 
@@ -210,18 +265,21 @@ app.get("/health", async () => ({ ok: true, sessions: sessions.size, phone: inte
 }));
 
 app.post("/twiml/inbound", async (req, reply) => {
-  if (!fromTwilio(req, `${baseUrl}/twiml/inbound`, req.body as Record<string, string>)) return reply.code(403).send();
+  const body = (req.body ?? {}) as Record<string, string>;
+  if (!fromTwilio(req, `${baseUrl}/twiml/inbound`, body)) return reply.code(403).send();
   reply.type("text/xml");
-  // A browser call was counted against its address when it asked for a token. A token is good for
-  // more than one call, so each browser is also counted here; a phone is counted by its number.
-  const from = (req.body as Record<string, string>).From || "anonymous";
-  if (!limits.allow() || !limits.allowSource(from.startsWith("client:") ? from : `tel:${from}`)) {
-    return `<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, this demo line is busy right now. Please try again later.</Say><Hangup/></Response>`;
-  }
+  const busy = `<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, this demo line is busy right now. Please try again later.</Say><Hangup/></Response>`;
+  // A browser call is counted against the address that asked for its token, however many tokens
+  // that address holds; a phone is counted by its number. Checked only once the line is known to
+  // be free, so being turned away for a busy line does not use up anyone's allowance.
+  const from = body.From || "anonymous";
+  const source = from.startsWith("client:") ? (tokenSources.get(from.slice(7))?.source ?? from) : `tel:${from}`;
+  if (!limits.allow() || !limits.allowSource(source)) return busy;
   // The web page sends the language its visitor picked; a phone caller sends none.
-  const { lang, other, flow, customer: customerId, view } = { ...phoneChoices, ...(req.body as Record<string, string>) };
+  const { lang, other, flow, customer: customerId, view } = { ...phoneChoices, ...body };
   // The page's feed id doubles as the session id, which is how its call finds its feed.
   const sessionId = view && live.claim(view) ? view : ((watchPhoneCalls && live.claimLatest()) || randomUUID());
+  if (!limits.reserve(sessionId)) return busy;
   const mine = pick(lang);
   if (flow === "restaurant") {
     // The visitor plays the restaurant: this call is the business line of a job a simulated customer starts.
@@ -240,9 +298,9 @@ app.post<{ Params: { id: string } }>("/twiml/demo/:id", async (req, reply) => {
   if (!fromTwilio(req, `${baseUrl}/twiml/demo/${entry.id}`, req.body as Record<string, string>)) return reply.code(403).send();
   reply.type("text/xml");
   // Only the assistant rings this line. Anyone else dialing the number would just run up the bill.
-  if ((req.body as Record<string, string>).From !== interpreterNumber) return `<?xml version="1.0" encoding="UTF-8"?><Response><Reject/></Response>`;
+  if ((req.body as Record<string, string> | undefined)?.From !== interpreterNumber) return `<?xml version="1.0" encoding="UTF-8"?><Response><Reject/></Response>`;
   // A different voice from the assistant, so the two are easy to tell apart on the line.
-  const language = takeDeskLanguage(entry.language);
+  const language = takeDeskLanguage(entry.id, entry.language);
   return fixedRelay(`/ws/demo/${entry.id}`, language, { role: "demo", language }, false, language === "zh-TW" ? "cmn-TW-Wavenet-B" : undefined, false);
 });
 
@@ -260,19 +318,33 @@ app.get("/", async (_req, reply) => reply.type("text/html; charset=utf-8").send(
 app.get("/voice-sdk.js", async (_req, reply) => reply.type("text/javascript").send(voiceSdk));
 
 /** The browser call goes to the TwiML App, whose voice URL is /twiml/inbound: same path as a phone call. */
-/** The visitor's address as the proxy in front of this server reports it; the socket's address when there is none. */
+/**
+ * The visitor's address. A header says whatever its sender likes, so one is believed only when
+ * CLIENT_IP_HEADER names the header that the proxy in front of this server sets itself
+ * (cf-connecting-ip behind Cloudflare, fly-client-ip on Fly). With none named, it is the socket's address.
+ */
+const clientIpHeader = process.env.CLIENT_IP_HEADER?.toLowerCase();
 function visitor(req: FastifyRequest): string {
-  const header = (name: string) => [req.headers[name]].flat()[0];
-  return header("cf-connecting-ip") ?? header("fly-client-ip") ?? header("x-forwarded-for")?.split(",").pop()?.trim() ?? req.ip;
+  const value = clientIpHeader ? [req.headers[clientIpHeader]].flat()[0] : undefined;
+  return value?.split(",").pop()?.trim() || req.ip;
 }
+
+/** Which address each web identity was issued to, so its calls count against that address. */
+const tokenSources = new Map<string, { source: string; at: number }>();
 
 app.get("/token", async (req, reply) => {
   const { apiKey, apiSecret, appSid } = webCall;
   if (!apiKey || !apiSecret || !appSid) return reply.code(503).send({ error: "Web calling is not set up on this server." });
-  if (!limits.allowSource(`ip:${visitor(req)}`)) return reply.code(429).send({ error: "That's a lot of calls from one place. Please try again in an hour." });
   if (!limits.allow()) return reply.code(429).send({ error: "The demo line is busy right now. Please try again later." });
+  const source = `ip:${visitor(req)}`;
+  // Calls are counted when they are placed. This only stops one address from collecting tokens (and feeds) without end.
+  if (!limits.allowSource(`token:${source}`, Date.now(), 30)) return reply.code(429).send({ error: "That's a lot of calls from one place. Please try again in an hour." });
+  const identity = `web-${randomUUID().slice(0, 8)}`;
+  const ttlMs = (limits.maxSessionMinutes * 60 + 120) * 1000;
+  for (const [id, t] of tokenSources) if (Date.now() - t.at > ttlMs) tokenSources.delete(id);
+  tokenSources.set(identity, { source, at: Date.now() });
   const token = new twilio.jwt.AccessToken(env("TWILIO_ACCOUNT_SID"), apiKey, apiSecret, {
-    identity: `web-${randomUUID().slice(0, 8)}`,
+    identity,
     // Must outlive the call: when the token expires the browser drops the line.
     ttl: limits.maxSessionMinutes * 60 + 120,
   });
@@ -361,6 +433,7 @@ app.post<{ Params: { id: string } }>("/status/:id", async (req, reply) => {
   const body = req.body as Record<string, string>;
   if (!fromTwilio(req, `${baseUrl}/status/${req.params.id}`, body)) return reply.code(403).send();
   const status = body.CallStatus ?? "";
+  ringing.delete(req.params.id);
   if (["busy", "no-answer", "failed", "canceled"].includes(status)) sessions.get(req.params.id)?.businessFailed(status);
   return reply.code(204).send();
 });
@@ -368,8 +441,7 @@ app.post<{ Params: { id: string } }>("/status/:id", async (req, reply) => {
 app.get("/ws/relay", { websocket: true }, (ws, req) => {
   if (!fromTwilio(req, `${wsBase}/ws/relay`)) return ws.close(1008, "bad signature");
   let leg: RelayLeg | undefined;
-  ws.on("message", (data) => {
-    const msg = JSON.parse(String(data)) as RelayInbound;
+  ws.on("message", guarded((msg) => {
     if (msg.type !== "setup") return leg?.receive(msg);
     const { role, sessionId, language } = msg.customParameters ?? {};
     if (!sessionId) return ws.close(1008, "no session");
@@ -402,7 +474,7 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
         silenceMs: 25_000,
         callerLanguage: customerLanguage,
         onTranscript: (e) => {
-          appendFileSync(log, JSON.stringify(e) + "\n");
+          logLine(log, e);
           watcher?.onTranscript(e);
         },
         onStatus: (s) => watcher?.onStatus(s),
@@ -427,6 +499,7 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
     if (role === "business") {
       const session = sessions.get(sessionId);
       if (!session) return ws.close(1008, "unknown session");
+      ringing.delete(sessionId);
       leg = new RelayLeg("business", ws, language ? [language] : []);
       leg.pauseMs = businessPauseMs;
       session.businessConnected(leg);
@@ -452,7 +525,7 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
       silenceMs: 25_000,
       callerLanguage: language,
       onTranscript: (e) => {
-        appendFileSync(log, JSON.stringify(e) + "\n");
+        logLine(log, e);
         watcher?.onTranscript(e);
       },
       onStatus: (s) => watcher?.onStatus(s),
@@ -467,7 +540,7 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
     sessions.set(sessionId, session);
     limits.begin(sessionId);
     session.start(leg);
-  });
+  }));
 });
 
 /** The demo businesses: a front desk with a fixed schedule, so there is always someone to call. */
@@ -504,8 +577,10 @@ app.get<{ Params: { id: string } }>("/ws/demo/:id", { websocket: true }, (ws, re
       if (text.includes("[hangup]")) setTimeout(() => leg.hangup(), 4000);
     });
   };
-  ws.on("message", (data) => {
-    const msg = JSON.parse(String(data)) as RelayInbound;
+  // Nothing else ends a desk call if whoever rang it never hangs up.
+  const cutoff = setTimeout(() => (leg ? leg.hangup() : ws.close()), limits.maxSessionMinutes * 60_000);
+  ws.on("close", () => clearTimeout(cutoff));
+  ws.on("message", guarded((msg) => {
     if (msg.type !== "setup") return leg?.receive(msg);
     language = msg.customParameters?.language ?? language;
     agent = new SoloAgent(llm, businessPrompt(id, language));
@@ -518,7 +593,7 @@ app.get<{ Params: { id: string } }>("/ws/demo/:id", { websocket: true }, (ws, re
       onClosed: () => abort?.abort(),
     });
     respond("[The phone rings and you pick up.]");
-  });
+  }));
 });
 
 const port = Number(process.env.PORT ?? 3000);

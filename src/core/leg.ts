@@ -4,6 +4,8 @@ import type { Party } from "./directives.ts";
 export interface LegHandlers {
   /** The person finished saying something. `lang` is a BCP-47 tag when known. */
   onPrompt(text: string, lang?: string): void;
+  /** The person is talking right now; their words will follow in `onPrompt` once they pause. */
+  onSpeaking?(): void;
   /** The person talked over the agent; `heard` is what was spoken before that. */
   onInterrupt(heard: string): void;
   /** The person pressed a key. */
@@ -42,4 +44,6 @@ export interface DirectoryEntry {
 /** Places the outbound call to a business. */
 export interface Dialer {
   dial(entry: DirectoryEntry, sessionId: string): Promise<void>;
+  /** Stop a call that is still ringing. */
+  cancel?(sessionId: string): void;
 }

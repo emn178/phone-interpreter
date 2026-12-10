@@ -247,3 +247,95 @@ test("words queued behind earlier speech are marked with when they will start, a
   assert.equal(said[0]!.delayMs, undefined);
   assert.equal(said[1]!.delayMs, 4200);
 });
+
+test("does not ask a caller who is in the middle of speaking whether they are still there", async () => {
+  const llm = new ScriptedLlm(["@caller Hello, how can I help?\n", "@caller Sure.\n"]);
+  const caller = new FakeLeg("caller");
+  const session = new InterpreterSession({
+    id: "s2",
+    llm,
+    system: "sys",
+    directory,
+    dialer: { async dial() {} },
+    silenceMs: 1000,
+    callerSilenceMs: 40,
+  });
+  session.start(caller);
+  await session.idle();
+  // They start talking before the wait is up and keep going past it.
+  await new Promise((r) => setTimeout(r, 20));
+  caller.handlers.onSpeaking?.();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(llm.seen.length, 1);
+  caller.handlers.onPrompt("I'd like a table", "en-US");
+  await session.idle();
+  assert.doesNotMatch(llm.seen[1]!.at(-1)!.content, /has not answered/);
+  session.finish("test over");
+});
+
+test("ends when the business hangs up after the caller has already gone", async () => {
+  const t = setup(["@do dial clinic\n", "@business Sorry, I have to go.\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.handlers.onClosed("hangup");
+  await t.session.idle();
+  t.business.handlers.onClosed("hangup");
+  assert.equal(t.session.isEnded, true);
+  assert.equal(t.ended(), "both lines closed");
+});
+
+test("tells the model when a reply that was cut short never ran its action", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const t = setup([
+    async function* () {
+      yield "@caller Calling now.\n@do dial clinic\n";
+      await gate;
+    },
+    "@caller Sure.\n",
+  ]);
+  t.session.start(t.caller);
+  await new Promise((r) => setTimeout(r, 10));
+  t.caller.handlers.onPrompt("wait", "en-US");
+  release();
+  await t.session.idle();
+  assert.deepEqual(t.dialed, []);
+  assert.match(t.llm.seen[1]!.at(-1)!.content, /NOT carried out: @do dial clinic/);
+});
+
+test("a noise on the business line does not drop the reply owed to the caller", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const t = setup([
+    "@do dial clinic\n",
+    async function* () {
+      yield "@caller Yes, ";
+      await gate;
+      yield "I will ask.\n";
+    },
+  ]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  t.caller.handlers.onPrompt("can you ask about parking", "en-US");
+  await new Promise((r) => setTimeout(r, 10));
+  t.business.handlers.onInterrupt("");
+  release();
+  await t.session.idle();
+  assert.deepEqual(t.caller.heard, ["Yes, I will ask."]);
+  t.session.finish("test over");
+});
+
+test("stops a call that is still ringing when the caller hangs up", async () => {
+  const llm = new ScriptedLlm(["@do dial clinic\n"]);
+  const caller = new FakeLeg("caller");
+  const cancelled: string[] = [];
+  const session = new InterpreterSession({
+    id: "s3", llm, system: "sys", directory,
+    dialer: { async dial() {}, cancel: (id) => cancelled.push(id) },
+  });
+  session.start(caller);
+  await session.idle();
+  caller.handlers.onClosed("hangup");
+  assert.equal(session.isEnded, true);
+  assert.deepEqual(cancelled, ["s3"]);
+});

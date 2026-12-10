@@ -52,6 +52,8 @@ export class SimulatedCaller implements CallLeg {
   private async answer(): Promise<void> {
     if (this.busy || this.closed) return;
     this.busy = true;
+    // Reading and composing takes a few seconds; tell the session someone is there, as a phone line would.
+    const composing = setInterval(() => this.handlers?.onSpeaking?.(), 2000);
     try {
       while (this.inbox.length && !this.closed) {
         const waiting = this.inbox.join(" ").length;
@@ -75,6 +77,7 @@ export class SimulatedCaller implements CallLeg {
     } catch (err) {
       this.leave(`simulated customer failed: ${(err as Error).message}`);
     } finally {
+      clearInterval(composing);
       this.busy = false;
     }
   }

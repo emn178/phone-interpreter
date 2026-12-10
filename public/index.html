@@ -85,7 +85,7 @@
   .line.business { grid-column: 2; justify-self: end; }
   #result { background: var(--card); border: 2px solid var(--accent); border-radius: 1rem; padding: 1rem 1.2rem; margin: 0 0 1.2rem; }
   #result[data-outcome="not_booked"], #result[data-outcome="unclear"] { border-color: var(--muted); }
-  #replay { margin: 0 0 1.2rem; padding: .8rem 1.2rem 1rem; background: var(--card); border: 1px solid var(--line); border-radius: 1rem; }
+  #replay { grid-column: 2; margin: .3rem 0 .6rem; padding: .7rem 1rem .9rem; background: var(--card); border: 1px solid var(--line); border-radius: 1rem; }
   #replay figcaption { font-size: .9rem; font-weight: 600; margin-bottom: .5rem; }
   #replay audio { display: block; width: 100%; }
   #past { margin: 2.5rem 0 0; }
@@ -114,7 +114,7 @@
     .options, #customers { grid-template-columns: 1fr; }
     .lanes { grid-template-columns: 1fr; }
     .lane-head.them { display: none; }
-    .line.caller, .line.agent.to-caller, .line.agent.to-business, .line.business { grid-column: 1; }
+    .line.caller, .line.agent.to-caller, .line.agent.to-business, .line.business, #replay { grid-column: 1; }
   }
   @media (prefers-reduced-motion: no-preference) { .line { animation: rise .25s ease-out; } @keyframes rise { from { opacity: 0; transform: translateY(6px); } } }
 </style>
@@ -225,19 +225,19 @@
       <h2></h2>
       <dl></dl>
     </div>
-    <figure id="replay" hidden>
-      <figcaption>Recording of the assistant's phone call to the restaurant</figcaption>
-      <audio controls preload="none"></audio>
-    </figure>
     <div class="lanes" id="lanes">
       <div class="lane-head" id="us-name">You and the assistant</div>
       <div class="lane-head them"><span id="them-name">The assistant and the business</span> <span class="chip" id="chip">Not called yet</span></div>
+      <figure id="replay" hidden>
+        <figcaption>Recording of this phone call</figcaption>
+        <audio controls preload="none"></audio>
+      </figure>
     </div>
   </section>
 
   <section id="past" hidden>
     <h2>Your past calls</h2>
-    <p class="muted">Kept in this browser only, until you delete them. The server does not keep them.</p>
+    <p class="muted">Kept in this browser only, until you delete them. The server keeps no copy of the recording, and deletes its own text log of a call after a week.</p>
     <ul id="past-list"></ul>
     <button type="button" class="quiet" id="past-clear">Delete all</button>
   </section>
@@ -246,7 +246,7 @@
   <ul class="plain muted">
     <li>This is a demo. The restaurants are fictional, and nothing is really booked.</li>
     <li>The assistant always says it is an AI, and it never pays for anything.</li>
-    <li>The assistant's call to the AI-run restaurant is recorded so you can play it back here; the server deletes it within the hour, and a copy stays in this browser under “Your past calls”. Your own line is not recorded.</li>
+    <li>The assistant's call to the AI-run restaurant is recorded so you can play it back here; the server drops it within the hour, and a copy stays in this browser under “Your past calls”. Your own line is not recorded.</li>
     <li>Calls are limited to ten minutes.</li>
   </ul>
 </main>
@@ -347,6 +347,19 @@
   }
   const lineNodes = new Map();
 
+  // The recording goes under the last thing said on the business line, where that call ended.
+  let replayBlobUrl = null;
+  function placeReplay(src) {
+    const replay = $("replay");
+    if (replayBlobUrl) URL.revokeObjectURL(replayBlobUrl);
+    replayBlobUrl = src.startsWith("blob:") ? src : null;
+    replay.querySelector("audio").src = src;
+    const last = [...lanes.querySelectorAll(".line.business, .line.to-business")].pop();
+    if (last) last.after(replay);
+    else lanes.append(replay);
+    replay.hidden = false;
+  }
+
   function show(e) {
     if (e.type === "line") {
       const who = e.who === "caller" ? (hosting ? "Customer" : "You") : e.who === "business" ? (hosting ? "You" : businessName) : "Assistant";
@@ -387,8 +400,7 @@
     } else if (e.type === "recording") {
       // A saved call plays its own copy; the server's has long been deleted.
       if (replaying) return;
-      $("replay").querySelector("audio").src = e.url;
-      $("replay").hidden = false;
+      placeReplay(e.url);
     } else if (e.type === "result") {
       result.dataset.outcome = e.outcome;
       result.querySelector(".badge").textContent = BADGES[e.outcome] || "";
@@ -428,15 +440,18 @@
   const KEEP = 30;
   let current = null;
   let replaying = false;
-  let saveTimer;
+  // One timer per call: a late save for the previous call must not cancel the current call's.
+  const saveTimers = new Map();
 
   function save(record) {
     if (!record.events.some((e) => e.type === "line")) return;
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => store.put(record).then(listCalls).catch(() => {}), 400);
+    clearTimeout(saveTimers.get(record.id));
+    saveTimers.set(record.id, setTimeout(() => {
+      saveTimers.delete(record.id);
+      store.put(record).then(listCalls).catch(() => {});
+    }, 400));
   }
-  function remember(e) {
-    const record = current;
+  function remember(record, e) {
     if (!record) return;
     record.events.push(e);
     save(record);
@@ -476,15 +491,13 @@
     }));
   }
   function openCall(c) {
-    if (call) return;
+    // Not while a call is up or being set up: its live view would be thrown away.
+    if (call || starting) return;
     reset();
     replaying = true;
     c.events.forEach(show);
     replaying = false;
-    if (c.audio) {
-      $("replay").querySelector("audio").src = URL.createObjectURL(c.audio);
-      $("replay").hidden = false;
-    }
+    if (c.audio) placeReplay(URL.createObjectURL(c.audio));
     livePanel.scrollIntoView({ block: "start", behavior: "smooth" });
   }
   $("past-clear").addEventListener("click", () => {
@@ -493,9 +506,18 @@
   listCalls();
 
   function reset() {
-    feed?.close();
+    // A call that has just ended may still be owed its result and recording. Its feed keeps
+    // filling its saved record in the background for a while, even with another call on screen.
+    if (feed && current) {
+      const old = feed;
+      setTimeout(() => old.close(), 180000);
+    } else {
+      feed?.close();
+    }
     feed = null;
     current = null;
+    if (replayBlobUrl) URL.revokeObjectURL(replayBlobUrl);
+    replayBlobUrl = null;
     lanes.querySelectorAll(".line").forEach((n) => n.remove());
     lineNodes.clear();
     result.hidden = true;
@@ -513,13 +535,14 @@
   /** Shows a call as it happens. With `keep`, it is also saved in this browser. */
   function watch(view, keep) {
     reset();
-    if (keep) current = { id: view, at: Date.now(), ...keep, events: [] };
+    const record = keep ? { id: view, at: Date.now(), ...keep, events: [] } : null;
+    current = record;
     // Stays open after the call, so the written result still arrives.
-    feed = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws/live/" + view);
-    feed.onmessage = (m) => {
+    const socket = (feed = new WebSocket(location.origin.replace(/^http/, "ws") + "/ws/live/" + view));
+    socket.onmessage = (m) => {
       const e = JSON.parse(m.data);
-      show(e);
-      remember(e);
+      if (feed === socket) show(e);
+      remember(record, e);
     };
   }
 
@@ -529,9 +552,12 @@
     button.disabled = state === "busy";
     status.textContent = message;
   };
-  const idle = (message = "") => { call = null; document.body.classList.remove("on-call"); set("idle", startLabel(), message); };
+  let starting = false;
+  const idle = (message = "") => { call = null; starting = false; document.body.classList.remove("on-call"); set("idle", startLabel(), message); };
 
   async function start() {
+    if (starting) return;
+    starting = true;
     set("busy", "Connecting…", "");
     try {
       const res = await fetch("/token");
@@ -547,6 +573,7 @@
       if (asRestaurant) params.customer = document.querySelector("input[name=customer]:checked")?.value || "";
       document.body.classList.add("on-call");
       call = await device.connect({ params });
+      starting = false;
       call.on("accept", () => set("live", "Hang up", asRestaurant
         ? "Your line is open. A customer is talking to the assistant; your phone will ring in a moment."
         : "You're connected. Go ahead and speak."));
