@@ -10,19 +10,45 @@ export interface RelayTwimlOptions {
   /** Languages the agent may speak on this line. The first is the default. */
   ttsLanguages: string[];
   dtmf?: boolean;
+  /** Silence, in ms, that counts as the end of the person's turn (600-5000). Twilio's default is about 3 seconds. */
+  speechTimeoutMs?: number;
+  /** Whether the person on the line can cut the agent off. Defaults to yes. */
+  interruptible?: boolean;
+  /** Words the speech recogniser should expect, such as business names. */
+  hints?: string[];
+  /** Overrides the voice for a single-language line. */
+  voice?: string;
 }
+
+/**
+ * Voices for languages where the default is wrong. With no voice set, Twilio reads
+ * Mandarin with an English ElevenLabs voice, which sounds like a foreign accent.
+ */
+const NATIVE_VOICES: Record<string, { ttsProvider: string; voice: string }> = {
+  "zh-TW": { ttsProvider: "Google", voice: "cmn-TW-Wavenet-A" },
+};
 
 /** TwiML that connects a call to our ConversationRelay WebSocket. */
 export function relayTwiml(o: RelayTwimlOptions): string {
   const multi = o.transcriptionLanguage === "multi";
+  const native = !multi && o.ttsLanguages.length === 1 ? NATIVE_VOICES[o.ttsLanguages[0]!] : undefined;
+  const voice = native ? { ...native, voice: o.voice ?? native.voice } : undefined;
   const attrs: Record<string, string> = {
     url: o.wsUrl,
     ttsLanguage: o.ttsLanguages[0] ?? "en-US",
     transcriptionLanguage: o.transcriptionLanguage,
-    interruptible: "speech",
+    interruptible: o.interruptible === false ? "none" : "any",
+    // Without this, what a person says while the agent is talking is thrown away,
+    // so a "yes" spoken over a long sentence never arrives.
+    reportInputDuringAgentSpeech: "any",
     dtmfDetection: String(o.dtmf ?? false),
     // Automatic language detection only works with this pair of providers.
     ...(multi ? { ttsProvider: "ElevenLabs", transcriptionProvider: "Deepgram" } : {}),
+    ...(voice ?? {}),
+    ...(o.speechTimeoutMs ? { speechTimeout: String(o.speechTimeoutMs) } : {}),
+    // Needed to end turns ourselves and to keep the last words before a hang-up (see RelayLeg).
+    partialPrompts: "true",
+    ...(o.hints?.length ? { hints: o.hints.join(",") } : {}),
   };
   const attrText = Object.entries(attrs)
     .map(([k, v]) => `${k}="${esc(v)}"`)

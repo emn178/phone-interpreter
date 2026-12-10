@@ -18,6 +18,16 @@ export interface SessionOptions {
   onEnded?: (reason: string) => void;
   /** How long to wait for more input before answering, so events that arrive together are answered together. */
   settleMs?: number;
+  /** Set when the caller picked a language before the call; otherwise it is detected from their speech. */
+  callerLanguage?: string;
+  /** While a business call is up, tell the agent when nobody has spoken for this long. Off when unset. */
+  silenceMs?: number;
+  /** With only the caller on the line: how long after the agent's words have played before asking again. */
+  callerSilenceMs?: number;
+  /** How long to wait for words after someone cuts in before asking them to repeat. */
+  interruptGraceMs?: number;
+  /** How long to wait after a very short business utterance, in case it is only the start of one. */
+  openerWaitMs?: number;
 }
 
 /**
@@ -41,6 +51,10 @@ export class InterpreterSession {
   private wake = false;
   /** Resolves when the session has nothing left to do; used by the simulator and tests. */
   private idleWaiters: Array<() => void> = [];
+  private silenceTimer?: NodeJS.Timeout;
+  private interruptTimer?: NodeJS.Timeout;
+  /** Silence notices sent since someone last spoke. */
+  private nudges = 0;
 
   constructor(private readonly opts: SessionOptions) {
     this.id = opts.id;
@@ -57,7 +71,13 @@ export class InterpreterSession {
   /** The caller's call connected. The agent opens the conversation. */
   start(caller: CallLeg): void {
     this.attach(caller);
-    this.event("[system] The caller's call has connected. Greet them.");
+    const lang = this.opts.callerLanguage;
+    if (lang) this.callerLang = lang;
+    this.event(
+      lang
+        ? `[system] The caller's call has connected. They chose to speak ${lang}. Greet them in that language only.`
+        : "[system] The caller's call has connected. Greet them.",
+    );
   }
 
   /** The outbound call to the business was answered. */
@@ -78,15 +98,33 @@ export class InterpreterSession {
     this.legs[who] = leg;
     leg.attach({
       onPrompt: (text, lang) => {
+        this.nudges = 0;
+        clearTimeout(this.interruptTimer);
         if (who === "caller" && lang) this.callerLang = lang;
         const code = who === "caller" ? this.callerLang : (lang ?? this.businessLang);
         this.log(who, text);
-        this.event(`[${who}, ${code}] ${text}`);
+        // A bare "okay" from the business is usually the start of a longer sentence that
+        // the recogniser split at a pause. Give the rest a moment to arrive before answering.
+        const opener = who === "business" && /^(好的?|嗯+|喔|是的?|對|可以|ok(ay)?|yes|yeah|sure|right|sí|vale)$/i.test(text.replace(/[\s，。,.!?！？]/g, ""));
+        this.event(`[${who}, ${code}] ${text}`, true, opener ? this.opts.openerWaitMs ?? 5000 : undefined);
       },
       onInterrupt: (heard) => {
+        this.log("system", `${who} interrupted`);
+        // Stop producing words nobody will hear. What they said arrives next as speech.
+        this.abort?.abort();
         this.event(`[system] The ${who} started talking over you. They heard only: "${heard}"`, false);
+        // If no words follow (a cough, a clipped syllable), do not leave the line dead. The wait has
+        // to outlast a long sentence, or the agent asks "say again?" while the person is still talking.
+        clearTimeout(this.interruptTimer);
+        this.interruptTimer = setTimeout(() => {
+          this.event(`[system] The ${who} cut in but nothing they said was caught. Ask them, in a few words, to say it again.`);
+        }, this.opts.interruptGraceMs ?? 15_000);
       },
-      onDigit: (digit) => this.event(`[system] The ${who} pressed ${digit}.`),
+      onDigit: (digit) => {
+        this.nudges = 0;
+        this.log("system", `${who} pressed ${digit}`);
+        this.event(`[system] The ${who} pressed ${digit}.`);
+      },
       onClosed: (reason) => {
         delete this.legs[who];
         if (this.ended) return;
@@ -107,7 +145,7 @@ export class InterpreterSession {
   }
 
   /** Queue something the agent should know. `reply` false means: tell it, but wait for speech before answering. */
-  private event(line: string, reply = true): void {
+  private event(line: string, reply = true, waitMs?: number): void {
     if (this.ended) return;
     this.pending.push(line);
     if (!reply) return;
@@ -118,7 +156,7 @@ export class InterpreterSession {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.run();
-    }, this.opts.settleMs ?? 0);
+    }, waitMs ?? this.opts.settleMs ?? 0);
   }
 
   private async run(): Promise<void> {
@@ -135,11 +173,39 @@ export class InterpreterSession {
       }
     } finally {
       this.running = false;
+      this.watchSilence();
       if (!this.timer) this.idleWaiters.splice(0).forEach((w) => w());
     }
   }
 
+  /**
+   * A phone line that stays silent is a failure nobody reports. Once the agent has
+   * finished speaking, wait for its words to play out plus `silenceMs`, then say so.
+   */
+  private watchSilence(spokenChars = this.lastSpokenChars): void {
+    clearTimeout(this.silenceTimer);
+    const ms = this.opts.silenceMs;
+    if (!ms || this.ended) return;
+    const onBusiness = Boolean(this.legs.business || this.dialing);
+    // With only the caller on the line, speak up only if the agent's last words went unanswered:
+    // a short "yes" is the answer speech recognition most often misses.
+    if (onBusiness ? this.nudges >= 3 : this.nudges >= 2 || !spokenChars) return;
+    const playback = Math.min(25_000, spokenChars * 240);
+    this.silenceTimer = setTimeout(() => {
+      if (this.running || this.ended) return;
+      this.nudges++;
+      this.event(
+        onBusiness
+          ? `[system] ${this.dialing ? "The business has not picked up yet" : "Nobody has spoken"} for a while (notice ${this.nudges} of 3).`
+          : `[system] The caller has not answered what you last said (notice ${this.nudges} of 2). They may have answered and not been heard.`,
+      );
+    }, (onBusiness ? ms : this.opts.callerSilenceMs ?? 5000) + playback);
+  }
+  private lastSpokenChars = 0;
+
   private async turn(): Promise<void> {
+    this.lastSpokenChars = 0;
+    clearTimeout(this.silenceTimer);
     const abort = new AbortController();
     this.abort = abort;
     let raw = "";
@@ -176,6 +242,7 @@ export class InterpreterSession {
     if (!leg) return; // nobody on that line; the words are dropped
     if (d.type === "say") {
       spoken[d.to] = (spoken[d.to] ?? "") + d.text;
+      this.lastSpokenChars += d.text.length;
       leg.say(d.text, d.to === "caller" ? this.callerLang : this.businessLang);
     } else {
       leg.endUtterance();
@@ -226,6 +293,8 @@ export class InterpreterSession {
     if (this.ended) return;
     this.ended = true;
     clearTimeout(this.timer);
+    clearTimeout(this.silenceTimer);
+    clearTimeout(this.interruptTimer);
     this.abort?.abort();
     this.legs.business?.hangup();
     this.legs.caller?.hangup();

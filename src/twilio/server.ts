@@ -49,17 +49,57 @@ function fromTwilio(req: FastifyRequest, url: string, params: Record<string, str
   return typeof signature === "string" && twilio.validateRequest(authToken, signature, url, params);
 }
 
-const callerRelay = (params: Record<string, string>) =>
-  relayTwiml({
-    wsUrl: `${wsBase}/ws/relay`,
-    params,
-    transcriptionLanguage: process.env.CALLER_TRANSCRIPTION_LANGUAGE ?? "multi",
-    ttsLanguages: (process.env.CALLER_TTS_LANGUAGES ?? "en-US").split(",").map((s) => s.trim()),
-  });
+const callerLanguages = (process.env.CALLER_TTS_LANGUAGES ?? "en-US").split(",").map((s) => s.trim());
+/** Languages a caller can pick up front. Automatic detection does not cover all of them (Mandarin, for one). */
+const pickable = new Set(["en-US", "es-US", "zh-TW"]);
+const callerRelay = (params: Record<string, string>, language?: string) =>
+  language
+    ? fixedRelay("/ws/relay", language, { ...params, language })
+    : relayTwiml({
+        speechTimeoutMs,
+        wsUrl: `${wsBase}/ws/relay`,
+        params,
+        transcriptionLanguage: process.env.CALLER_TRANSCRIPTION_LANGUAGE ?? "multi",
+        ttsLanguages: callerLanguages,
+      });
+
+/** Test aid: keep audio of both lines in the Twilio console. Off unless RECORD_CALLS=true. */
+const recordCalls = process.env.RECORD_CALLS === "true";
+function record(callSid: string) {
+  if (!recordCalls) return;
+  client.calls(callSid).recordings.create({ recordingChannels: "dual" }).catch((e: Error) => console.error(`recording failed: ${e.message}`));
+}
+
+/**
+ * Optional: silence, in ms, that ends someone's turn. Setting 900 made no measurable
+ * difference to the reply delay on recordings, so it is left at Twilio's default.
+ */
+const speechTimeoutMs = process.env.SPEECH_TIMEOUT_MS ? Number(process.env.SPEECH_TIMEOUT_MS) : undefined;
+
+/**
+ * A business often says several sentences in a row, with a breath between them. Answering
+ * after the first one talks over the rest, so that line gets a longer pause than the caller's.
+ */
+const businessPauseMs = Number(process.env.BUSINESS_PAUSE_MS ?? 1600);
 
 /** A line where one known language is spoken: the business side of a call, or a demo business. */
-const fixedRelay = (path: string, language: string, params: Record<string, string>, dtmf = false) =>
-  relayTwiml({ wsUrl: `${wsBase}${path}`, params, transcriptionLanguage: language, ttsLanguages: [language], dtmf });
+const fixedRelay = (path: string, language: string, params: Record<string, string>, dtmf = false, voice?: string, interruptible = true) =>
+  relayTwiml({
+    interruptible,
+    speechTimeoutMs,
+    wsUrl: `${wsBase}${path}`,
+    params,
+    transcriptionLanguage: language,
+    ttsLanguages: [language],
+    dtmf,
+    voice,
+    // Names the recogniser would otherwise mishear.
+    // Chinese names only: English words in the hints showed up as stray "Moon" in Mandarin transcripts.
+    // Business names, plus the one-word answers that get dropped most often.
+    hints: language.startsWith("zh")
+      ? [...dir.flatMap((e) => e.name.match(/[\u3400-\u9fff]+/g) ?? []), "好", "好的", "對", "是", "可以", "沒錯", "不對", "不是", "不用"]
+      : [],
+  });
 
 const dialer: Dialer = {
   async dial(entry, sessionId) {
@@ -67,7 +107,7 @@ const dialer: Dialer = {
     await client.calls.create({
       to: entry.number,
       from: interpreterNumber,
-      twiml: fixedRelay("/ws/relay", entry.language, { role: "business", sessionId }, true),
+      twiml: fixedRelay("/ws/relay", entry.language, { role: "business", sessionId, language: entry.language }, true),
       timeLimit: limits.maxSessionMinutes * 60,
       statusCallback: `${baseUrl}/status/${sessionId}`,
       statusCallbackEvent: ["completed"],
@@ -87,7 +127,9 @@ app.post("/twiml/inbound", async (req, reply) => {
   if (!limits.allow()) {
     return `<?xml version="1.0" encoding="UTF-8"?><Response><Say>Sorry, this demo line is busy right now. Please try again later.</Say><Hangup/></Response>`;
   }
-  return callerRelay({ role: "caller", sessionId: randomUUID() });
+  // The web page sends the language its visitor picked; a phone caller sends none.
+  const lang = (req.body as Record<string, string>).lang;
+  return callerRelay({ role: "caller", sessionId: randomUUID() }, lang && pickable.has(lang) ? lang : undefined);
 });
 
 app.post<{ Params: { id: string } }>("/twiml/demo/:id", async (req, reply) => {
@@ -95,7 +137,8 @@ app.post<{ Params: { id: string } }>("/twiml/demo/:id", async (req, reply) => {
   if (!entry) return reply.code(404).send();
   if (!fromTwilio(req, `${baseUrl}/twiml/demo/${entry.id}`, req.body as Record<string, string>)) return reply.code(403).send();
   reply.type("text/xml");
-  return fixedRelay(`/ws/demo/${entry.id}`, entry.language, { role: "demo" });
+  // A different voice from the assistant, so the two are easy to tell apart on the line.
+  return fixedRelay(`/ws/demo/${entry.id}`, entry.language, { role: "demo" }, false, entry.language === "zh-TW" ? "cmn-TW-Wavenet-B" : undefined, false);
 });
 
 // --- Web entrance: the same assistant, reached from a browser instead of a phone number. ---
@@ -118,7 +161,8 @@ app.get("/token", async (_req, reply) => {
   if (!limits.allow()) return reply.code(429).send({ error: "The demo line is busy right now. Please try again later." });
   const token = new twilio.jwt.AccessToken(env("TWILIO_ACCOUNT_SID"), apiKey, apiSecret, {
     identity: `web-${randomUUID().slice(0, 8)}`,
-    ttl: 300,
+    // Must outlive the call: when the token expires the browser drops the line.
+    ttl: limits.maxSessionMinutes * 60 + 120,
   });
   token.addGrant(new twilio.jwt.AccessToken.VoiceGrant({ outgoingApplicationSid: appSid, incomingAllow: false }));
   return { token: token.toJwt() };
@@ -139,16 +183,18 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
   ws.on("message", (data) => {
     const msg = JSON.parse(String(data)) as RelayInbound;
     if (msg.type !== "setup") return leg?.receive(msg);
-    const { role, sessionId } = msg.customParameters ?? {};
+    const { role, sessionId, language } = msg.customParameters ?? {};
     if (!sessionId) return ws.close(1008, "no session");
+    record(msg.callSid);
     if (role === "business") {
       const session = sessions.get(sessionId);
       if (!session) return ws.close(1008, "unknown session");
-      leg = new RelayLeg("business", ws);
+      leg = new RelayLeg("business", ws, language ? [language] : []);
+      leg.pauseMs = businessPauseMs;
       session.businessConnected(leg);
       return;
     }
-    leg = new RelayLeg("caller", ws);
+    leg = new RelayLeg("caller", ws, language ? [language] : callerLanguages);
     const log = `logs/${sessionId}.jsonl`;
     const session = new InterpreterSession({
       id: sessionId,
@@ -157,6 +203,9 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
       directory: dir,
       dialer,
       settleMs: 120,
+      // Long enough for the other side to hear the question and say a full answer.
+      silenceMs: 25_000,
+      callerLanguage: language,
       onTranscript: (e) => appendFileSync(log, JSON.stringify(e) + "\n"),
       onEnded: () => {
         clearTimeout(cutoff);
@@ -176,10 +225,12 @@ app.get<{ Params: { id: string } }>("/ws/demo/:id", { websocket: true }, (ws, re
   const id = req.params.id;
   if (!fromTwilio(req, `${wsBase}/ws/demo/${id}`)) return ws.close(1008, "bad signature");
   const agent = new SoloAgent(llm, businessPrompt(id));
-  const leg = new RelayLeg("business", ws);
+  const leg = new RelayLeg("business", ws, dir.filter((e) => e.id === id).map((e) => e.language));
+  leg.pauseMs = businessPauseMs;
   let abort: AbortController | undefined;
   let queue: Promise<void> = Promise.resolve();
   const respond = (heard: string) => {
+    console.log(`[demo ${id}] heard: ${heard}`);
     abort?.abort();
     queue = queue.then(async () => {
       const mine = (abort = new AbortController());
@@ -197,7 +248,10 @@ app.get<{ Params: { id: string } }>("/ws/demo/:id", { websocket: true }, (ws, re
         if (!mine.signal.aborted) leg.say(id === "moon_rabbit" ? "不好意思，可以再說一次嗎？" : "Sorry, could you repeat that?");
       }
       leg.endUtterance();
-      if (text.includes("[hangup]")) leg.hangup();
+      console.log(`[demo ${id}] said: ${text.trim()}`);
+      // The caller's speech recogniser needs a few seconds after the last word before it
+      // hands over the sentence. Hanging up sooner loses the goodbye, as a recording showed.
+      if (text.includes("[hangup]")) setTimeout(() => leg.hangup(), 4000);
     });
   };
   leg.attach({

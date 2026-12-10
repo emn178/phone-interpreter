@@ -52,11 +52,39 @@ test("sets the language again at the start of each utterance", () => {
   );
 });
 
-test("joins speech that arrives in pieces into one prompt", () => {
+test("hands over a growing sentence once, when it is finished", () => {
   const { l, events } = leg();
   l.receive({ type: "prompt", voicePrompt: "我想", lang: "zh-TW", last: false });
-  l.receive({ type: "prompt", voicePrompt: "預約", lang: "zh-TW", last: true });
+  l.receive({ type: "prompt", voicePrompt: "我想預約", lang: "zh-TW", last: false });
+  l.receive({ type: "prompt", voicePrompt: "我想預約", lang: "zh-TW", last: true });
   assert.deepEqual(events, ["prompt:我想預約:zh-TW"]);
+});
+
+test("ends the turn after a pause without waiting for Twilio, and does not repeat it", async () => {
+  const { l, events } = leg();
+  l.pauseMs = 10;
+  l.receive({ type: "prompt", voicePrompt: "兩個人", lang: "zh-TW", last: false });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(events, ["prompt:兩個人:zh-TW"]);
+  l.receive({ type: "prompt", voicePrompt: "兩個人,", lang: "zh-TW", last: true });
+  assert.deepEqual(events, ["prompt:兩個人:zh-TW"]);
+});
+
+test("hands over only the new words when the person carries on after a pause", async () => {
+  const { l, events } = leg();
+  l.pauseMs = 10;
+  l.receive({ type: "prompt", voicePrompt: "星期五", lang: "zh-TW", last: false });
+  await new Promise((r) => setTimeout(r, 30));
+  l.receive({ type: "prompt", voicePrompt: "星期五晚上七點", lang: "zh-TW", last: false });
+  l.receive({ type: "prompt", voicePrompt: "星期五晚上七點", lang: "zh-TW", last: true });
+  assert.deepEqual(events, ["prompt:星期五:zh-TW", "prompt:晚上七點:zh-TW"]);
+});
+
+test("keeps the words heard just before the line drops", () => {
+  const { ws, l, events } = leg();
+  l.receive({ type: "prompt", voicePrompt: "訂位完成，再見", lang: "zh-TW", last: false });
+  ws.emit("close");
+  assert.deepEqual(events, ["prompt:訂位完成，再見:zh-TW", "closed:call ended"]);
 });
 
 test("drops unsent words when the person interrupts", () => {

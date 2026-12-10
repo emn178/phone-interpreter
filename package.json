@@ -13,7 +13,8 @@
     "start": "tsx src/twilio/server.ts",
     "sim": "tsx src/sim/run.ts",
     "test": "node --import tsx --test test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "setup": "tsx src/twilio/setup.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.136.0",
