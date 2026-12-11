@@ -6,6 +6,11 @@ export interface LegHandlers {
   onPrompt(text: string, lang?: string): void;
   /** The person is talking right now; their words will follow in `onPrompt` once they pause. */
   onSpeaking?(): void;
+  /**
+   * The person has paused, briefly, after saying this. It is probably their whole turn, but not yet
+   * certainly: `onPrompt` follows with the same words if they stay quiet, `onSpeaking` if they go on.
+   */
+  onPreview?(text: string, lang?: string): void;
   /** The person talked over the agent; `heard` is what was spoken before that. */
   onInterrupt(heard: string): void;
   /** The person pressed a key. */

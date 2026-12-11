@@ -12,6 +12,8 @@
     "dev": "tsx watch src/twilio/server.ts",
     "start": "tsx src/twilio/server.ts",
     "sim": "tsx src/sim/run.ts",
+    "calls": "tsx src/sim/calls.ts",
+    "pauses": "tsx src/sim/pauses.ts",
     "test": "node --import tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "setup": "tsx src/twilio/setup.ts"

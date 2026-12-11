@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Phone Interpreter</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   :root { color-scheme: light dark; --fg: #1c1b1a; --bg: #faf8f5; --card: #ffffff; --muted: #6b6762; --accent: #1f6f5c; --tint: #e3f0ec; --danger: #b3392f; --line: #e2ddd6; }
   @media (prefers-color-scheme: dark) { :root { --fg: #f1eee9; --bg: #171615; --card: #201e1d; --muted: #a39e97; --accent: #58b79f; --tint: #1d312c; --danger: #e0766c; --line: #33302d; } }
@@ -55,6 +56,10 @@
   #customers { grid-template-columns: repeat(3, 1fr); margin-bottom: .6rem; }
   button { font: inherit; font-weight: 600; padding: .85rem 1.7rem; border-radius: 999px; border: 0; background: var(--accent); color: var(--bg); cursor: pointer; }
   button[data-state="live"] { background: var(--danger); }
+  button[data-state="waiting"] { background: transparent; color: inherit; border: 1px solid currentColor; }
+  button[data-state="ringing"] { animation: ringing 0.9s ease-in-out infinite; }
+  @keyframes ringing { 50% { transform: scale(1.06); } }
+  @media (prefers-reduced-motion: reduce) { button[data-state="ringing"] { animation: none; } }
   button:disabled { opacity: .55; cursor: default; }
   button:focus-visible { outline: 3px solid var(--fg); outline-offset: 3px; }
   .go { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem; margin: 0 0 .8rem; }
@@ -226,7 +231,7 @@
       <p class="dial"><a id="tel"></a></p>
       <ul class="plain muted">
         <li>Say what you need in English or Spanish. The assistant works out which.</li>
-        <li>Try: “I'd like a table for four at Moon Rabbit Kitchen this Saturday at seven.”</li>
+        <li>Try: “I'd like a table for four at Sunshine Kitchen this Saturday at seven.”</li>
         <li>The transcript and translation appear only for calls made in this browser.</li>
       </ul>
     </div>
@@ -308,7 +313,7 @@
     $("brief-box").hidden = !hosting;
     $("hint").textContent = hosting
       ? "Try: say that time is full, ask for a deposit, or ask about allergies, and see what comes back."
-      : "Try: “I'd like a table for four at Moon Rabbit Kitchen this Saturday at seven.”";
+      : "Try: “I'd like a table for four at Sunshine Kitchen this Saturday at seven.”";
     if (!call) button.textContent = startLabel();
 
     node("n-customer", !hosting, hosting ? "Simulated by AI" : "You");
@@ -342,22 +347,68 @@
   let businessName = "The business";
   const usName = $("us-name");
 
-  // Two short tones, like a phone ringing, when the assistant calls the visitor's restaurant.
+  // A phone ringing, twice, when the assistant calls the visitor's restaurant: long enough that it cannot be
+  // taken for a click or a connection tone.
   function ring() {
     try {
       const ctx = new AudioContext();
-      [0, 0.45].forEach((at) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.frequency.value = 440;
-        gain.gain.setValueAtTime(0.12, ctx.currentTime + at);
-        gain.gain.setValueAtTime(0, ctx.currentTime + at + 0.3);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(ctx.currentTime + at);
-        osc.stop(ctx.currentTime + at + 0.32);
+      [0, 0.5, 2.2, 2.7].forEach((at) => {
+        [440, 480].forEach((hz) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.frequency.value = hz;
+          gain.gain.setValueAtTime(0.1, ctx.currentTime + at);
+          gain.gain.setValueAtTime(0, ctx.currentTime + at + 0.4);
+          osc.connect(gain).connect(ctx.destination);
+          osc.start(ctx.currentTime + at);
+          osc.stop(ctx.currentTime + at + 0.42);
+        });
       });
-      setTimeout(() => ctx.close(), 1500);
+      setTimeout(() => ctx.close(), 4000);
     } catch {}
+  }
+  // The visitor's restaurant phone: rings until they press Answer, or the assistant gives up.
+  let ringTimer = null;
+  function startRinging() {
+    stopRinging();
+    ring();
+    ringTimer = setInterval(ring, 4500);
+    set("ringing", "Answer", "Your phone is ringing: the assistant is calling you. Press Answer to pick up.");
+    // The visitor has usually scrolled down to read the conversation; the button to pick up is above it.
+    button.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
+    button.focus({ preventScroll: true });
+  }
+  function stopRinging() {
+    clearInterval(ringTimer);
+    ringTimer = null;
+  }
+  // Opening the restaurant line starts no phone call: the customer talks to the assistant in text, and
+  // the call is placed from here only when the visitor picks up.
+  let host = null;
+  async function answer() {
+    stopRinging();
+    try { feed?.send("answer"); } catch {}
+    set("busy", "Connecting…", "");
+    const over = (message) => {
+      call = null;
+      if (host) set("waiting", "Close the line", message || "The call ended. Your line stays open in case the assistant rings again.");
+      else idle(message || "Call ended.");
+    };
+    try {
+      call = await host.device.connect({ params: host.params });
+      call.on("accept", () => set("live", "Hang up", "You picked up. Say hello."));
+      call.on("disconnect", () => over());
+      call.on("cancel", () => over());
+      call.on("error", (e) => over(e.message));
+    } catch (e) {
+      over(e.name === "NotAllowedError" ? "The microphone is blocked. Allow it for this page and try again." : e.message);
+    }
+  }
+  function closeLine(message = "Line closed.") {
+    try { feed?.send("close"); } catch {}
+    try { host?.device.destroy(); } catch {}
+    host = null;
+    idle(message);
   }
   function heads() {
     usName.textContent = hosting ? "The customer (simulated) and the assistant" : "You and the assistant";
@@ -410,10 +461,11 @@
       if (e.business) businessName = e.business.name;
       heads();
       if (CHIPS[e.state]) { chip.textContent = CHIPS[e.state]; chip.dataset.state = e.state; }
-      // The visitor's line is already open; this is the moment the assistant starts talking to them.
-      if (hosting && e.state === "connected" && call) {
-        ring();
-        status.textContent = "Your line is ringing. Say hello to pick up.";
+      if (hosting && host) {
+        if (e.state === "dialing" && !call) startRinging();
+        else if (e.state === "business_failed" && ringTimer) { stopRinging(); set("waiting", "Close the line", "You missed the call."); }
+        // The customer's conversation is over: there is nothing left to ring this line.
+        else if (e.state === "ended") { const d = host.device; host = null; stopRinging(); if (!call) { try { d.destroy(); } catch {} idle("The customer's call is over."); } }
       }
     } else if (e.type === "recording") {
       // A saved call plays its own copy; the server's has long been deleted.
@@ -571,7 +623,7 @@
     status.textContent = message;
   };
   let starting = false;
-  const idle = (message = "") => { call = null; starting = false; document.body.classList.remove("on-call"); set("idle", startLabel(), message); };
+  const idle = (message = "") => { stopRinging(); host = null; call = null; starting = false; document.body.classList.remove("on-call"); set("idle", startLabel(), message); };
 
   async function start() {
     if (starting) return;
@@ -587,16 +639,32 @@
       // A device error while a call is up is not the end of the call; the call reports its own.
       device.on("error", (e) => { if (!call || call.status() === "closed") idle(e.message); });
       const lang = picker.value;
+      // Waiting for the phone to ring is silent: the connection tone sounded like the call itself.
+      if (flow() === "restaurant") { try { device.audio.outgoing(false); } catch {} }
       const asRestaurant = flow() === "restaurant";
       if (body.view) watch(body.view, { flow: flow(), mine: lang, other: otherPicker.value });
       const params = { flow: flow(), other: otherPicker.value, ...(lang && { lang }), ...(body.view && { view: body.view }) };
       if (asRestaurant) params.customer = document.querySelector("input[name=customer]:checked")?.value || "";
       document.body.classList.add("on-call");
+      if (asRestaurant) {
+        // Ask for the microphone now, not in the middle of a ringing phone.
+        (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach((t) => t.stop());
+        const opened = await fetch("/host/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...withCode().headers },
+          body: JSON.stringify({ view: body.view, lang, other: otherPicker.value, customer: params.customer }),
+        });
+        if (!opened.ok) throw new Error((await opened.json()).error || "Could not open the line.");
+        // Tells the server which page holds the line, so it can end the conversation if this page goes away.
+        if (feed.readyState === 1) feed.send("host"); else feed.addEventListener("open", () => feed.send("host"));
+        host = { device, params };
+        starting = false;
+        set("waiting", "Close the line", "Your line is open, with no call yet. A customer is talking to the assistant first; your phone will ring in about 20 seconds.");
+        return;
+      }
       call = await device.connect({ params });
       starting = false;
-      call.on("accept", () => set("live", "Hang up", asRestaurant
-        ? "Your line is open. A customer is talking to the assistant; your phone will ring in a moment."
-        : "You're connected. Go ahead and speak."));
+      call.on("accept", () => set("live", "Hang up", "You're connected. Go ahead and speak."));
       call.on("disconnect", () => { device.destroy(); idle("Call ended."); });
       call.on("cancel", () => { device.destroy(); idle("Call ended."); });
       call.on("error", (e) => { device.destroy(); idle(e.message); });
@@ -609,7 +677,7 @@
   const shared = new URLSearchParams(location.search).get("view");
   if (shared) watch(shared);
 
-  button.addEventListener("click", () => (call ? call.disconnect() : start()));
+  button.addEventListener("click", () => (ringTimer ? answer() : call ? call.disconnect() : host ? closeLine() : start()));
   arrange();
 
   $("gate").addEventListener("submit", async (ev) => {

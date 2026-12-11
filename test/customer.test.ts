@@ -56,8 +56,8 @@ test("the simulated customer says nothing more once the line is hung up", async 
 test("the demo restaurant and the customer take the language chosen for them", () => {
   assert.equal(directory({ restaurant: "+1555" })[0]!.language, "zh-TW");
   assert.equal(directory({ restaurant: "+1555" }, "en-US")[0]!.language, "en-US");
-  assert.match(businessPrompt("moon_rabbit"), /月兔小館您好/);
-  assert.match(businessPrompt("moon_rabbit", "es-US"), /only Spanish/);
+  assert.match(businessPrompt("sunshine_kitchen"), /陽光餐廳您好/);
+  assert.match(businessPrompt("sunshine_kitchen", "es-US"), /only Spanish/);
   assert.equal(hostedDirectory("en-US")[0]!.language, "en-US");
   const p = customerPrompt("zh-TW", customerBrief("birthday"), "Lantern House");
   assert.match(p, /Mandarin/);

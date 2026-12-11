@@ -50,7 +50,7 @@ test("a call result is read from the model's JSON, and junk is refused", async (
   const seen: string[] = [];
   const ok = await summarize(
     says('Here: {"outcome":"booked","headline":"Table booked.","details":[{"label":"Day","value":"Friday"},{"label":7,"value":"x"}]}', seen),
-    "Moon Rabbit Kitchen",
+    "Sunshine Kitchen",
     lines,
     "en-US",
   );

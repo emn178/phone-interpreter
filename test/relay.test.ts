@@ -162,6 +162,7 @@ test("a sentence the recogniser tidied up after it was handed over is not heard 
   ] as const) {
     const { l, events } = leg();
     l.pauseMs = 5;
+    l.unfinishedPauseMs = 5;
     l.receive({ type: "prompt", voicePrompt: partial, lang: "en-US", last: false });
     await new Promise((r) => setTimeout(r, 15));
     l.receive({ type: "prompt", voicePrompt: final, lang: "en-US", last: true });
@@ -180,4 +181,68 @@ test("a line we have hung up hands over nothing more", async () => {
   await new Promise((r) => setTimeout(r, 15));
   ws.emit("close");
   assert.deepEqual(events, []);
+});
+
+test("tells a thinking pause from a finished sentence by where the words stop", async () => {
+  const { looksUnfinished } = await import("../src/twilio/relayLeg.ts");
+  for (const t of ["I'd like a table on Saturday at", "My number is two zero six,", "我想訂星期五晚上然後", "Quiero una mesa para", "for four people and"]) assert.equal(looksUnfinished(t), true, t);
+  for (const t of ["I'd like a table on Saturday at seven.", "Emily Carter", "好", "我想訂星期五晚上六點半", "Sí", "Yes, go ahead"]) assert.equal(looksUnfinished(t), false, t);
+});
+
+test("reports a probable end of turn early, and a tidied copy of the same words does not restart the wait", async () => {
+  const { l, events } = leg();
+  l.pauseMs = 60;
+  l.earlyMs = 20;
+  const previews: string[] = [];
+  const original = (l as unknown as { handlers: { onPreview?: (t: string) => void } }).handlers;
+  original.onPreview = (t) => previews.push(t);
+  l.receive({ type: "prompt", voicePrompt: "quiero una mesa", lang: "es-US", last: false });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.deepEqual(previews, ["quiero una mesa"]);
+  // The finished sentence arrives late; the turn must still end 60 ms after the words, not after this.
+  l.receive({ type: "prompt", voicePrompt: "Quiero una mesa.", lang: "es-US", last: true });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(events.filter((e) => e.startsWith("prompt:")).length, 1);
+});
+
+test("holds speech until Twilio has closed the utterance it is answering, but not for ever", async () => {
+  const { ws, l } = leg();
+  l.speakHoldMs = 60;
+  l.receive({ type: "prompt", voicePrompt: "喂你好", lang: "zh-TW", last: false });
+  l.say("您好。", "zh-TW");
+  l.endUtterance();
+  assert.equal(ws.sent.length, 0);
+  l.receive({ type: "prompt", voicePrompt: "喂你好", lang: "zh-TW", last: true });
+  assert.equal(ws.sent.length, 1);
+  // The finished prompt never arrives: the line is said anyway after the hold.
+  l.receive({ type: "prompt", voicePrompt: "在嗎", lang: "zh-TW", last: false });
+  l.say("在的。", "zh-TW");
+  l.endUtterance();
+  assert.equal(ws.sent.length, 1);
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(ws.sent.length, 2);
+});
+
+test("a goodbye held back for their sentence to close is still said before hanging up", () => {
+  const { ws, l } = leg();
+  l.receive({ type: "prompt", voicePrompt: "謝謝再見", lang: "zh-TW", last: false });
+  l.say("再見。", "zh-TW");
+  l.endUtterance();
+  assert.equal(ws.sent.length, 0);
+  l.hangup();
+  assert.equal(ws.sent[0].token, "再見。");
+});
+
+test("speech still held is dropped, and reported as unheard, when the person goes on talking", async () => {
+  const { ws, l, events } = leg();
+  l.pauseMs = 20;
+  l.receive({ type: "prompt", voicePrompt: "所以你是要星期五", lang: "zh-TW", last: false });
+  await new Promise((r) => setTimeout(r, 40));
+  l.say("對，星期五。", "zh-TW");
+  l.endUtterance();
+  assert.equal(ws.sent.length, 0);
+  l.receive({ type: "prompt", voicePrompt: "所以你是要星期五 姓陳嗎", lang: "zh-TW", last: false });
+  assert.deepEqual(events, ["prompt:所以你是要星期五:zh-TW", "interrupt:"]);
+  l.receive({ type: "prompt", voicePrompt: "所以你是要星期五 姓陳嗎", lang: "zh-TW", last: true });
+  assert.equal(ws.sent.length, 0);
 });

@@ -73,6 +73,8 @@ function pruneLogs() {
   }
 }
 pruneLogs();
+// Timings only, no words: the gaps between what people say, for tuning how long to wait for them.
+RelayLeg.recordPauses = process.env.PAUSE_LOG !== "false";
 setInterval(pruneLogs, 3_600_000).unref();
 /** A full disk must not take a call down with it. */
 function logLine(file: string, entry: unknown) {
@@ -243,7 +245,7 @@ const dialer: Dialer = {
     const note = { language: entry.language, at: Date.now() };
     const waiting = deskLanguages.get(entry.id) ?? [];
     deskLanguages.set(entry.id, waiting);
-    if (entry.id === "moon_rabbit") waiting.push(note);
+    if (entry.id === "sunshine_kitchen") waiting.push(note);
     try {
       const placed = await client.calls.create({
         to: entry.number,
@@ -292,22 +294,22 @@ app.post("/twiml/inbound", async (req, reply) => {
   // A browser call is counted against the address that asked for its token, however many tokens
   // that address holds; a phone is counted by its number. Checked only once the line is known to
   // be free, so being turned away for a busy line does not use up anyone's allowance.
+  // The visitor playing the restaurant has pressed Answer. Their conversation is already running and
+  // already counted: this call only joins it, and only while their phone is ringing.
+  if (body.flow === "restaurant") {
+    const h = hosted.get(body.view ?? "");
+    if (!h || !h.ringing || h.desk) return `<?xml version="1.0" encoding="UTF-8"?><Response><Reject/></Response>`;
+    return fixedRelay("/ws/relay", h.language, { role: "desk", sessionId: body.view!, language: h.language });
+  }
   const from = body.From || "anonymous";
   const source = from.startsWith("client:") ? (tokenSources.get(from.slice(7))?.source ?? from) : `tel:${from}`;
   if (!limits.allow() || !limits.allowSource(source)) return busy;
   // The web page sends the language its visitor picked; a phone caller sends none.
-  const { lang, other, flow, customer: customerId, view } = { ...phoneChoices, ...body };
+  const { lang, other, view } = { ...phoneChoices, ...body };
   // The page's feed id doubles as the session id, which is how its call finds its feed.
   const sessionId = view && live.claim(view) ? view : ((watchPhoneCalls && live.claimLatest()) || randomUUID());
   if (!limits.reserve(sessionId)) return busy;
   const mine = pick(lang);
-  if (flow === "restaurant") {
-    // The visitor plays the restaurant: this call is the business line of a job a simulated customer starts.
-    const desk = mine ?? "en-US";
-    const customer = pick(other) ?? (desk === "zh-TW" ? "en-US" : "zh-TW");
-    choices.set(sessionId, { flow: "restaurant", mine: desk, other: customer, brief: customerBrief(customerId), at: Date.now() });
-    return fixedRelay("/ws/relay", desk, { role: "desk", sessionId, language: desk });
-  }
   choices.set(sessionId, { flow: "customer", mine, other: pick(other), brief: "", at: Date.now() });
   return callerRelay({ role: "caller", sessionId }, mine);
 });
@@ -336,6 +338,9 @@ const voiceSdk = readFileSync(new URL("../../node_modules/@twilio/voice-sdk/dist
 
 app.get("/", async (_req, reply) => reply.type("text/html; charset=utf-8").send(page));
 app.get("/voice-sdk.js", async (_req, reply) => reply.type("text/javascript").send(voiceSdk));
+const favicon = readFileSync(new URL("../../public/favicon.svg", import.meta.url), "utf8");
+app.get("/favicon.svg", async (_req, reply) => reply.type("image/svg+xml").header("Cache-Control", "public, max-age=86400").send(favicon));
+app.get("/favicon.ico", async (_req, reply) => reply.redirect("/favicon.svg"));
 
 /** The browser call goes to the TwiML App, whose voice URL is /twiml/inbound: same path as a phone call. */
 /**
@@ -387,11 +392,114 @@ app.get<{ Params: { id: string } }>("/recording/:id", async (req, reply) => {
   return reply.code(206).header("Content-Range", `bytes ${start}-${end}/${audio.length}`).send(audio.subarray(start, end + 1));
 });
 
+/**
+ * A visitor playing the restaurant. Opening their line starts only the conversation between the simulated
+ * customer and the assistant, in text. No phone call exists until the assistant rings them and they press
+ * Answer: before that there was nothing to hear, and a silent call was being paid for and recorded.
+ */
+interface Hosted {
+  session: InterpreterSession;
+  language: string;
+  /** The assistant has dialed and the page is ringing. */
+  ringing: boolean;
+  missed?: NodeJS.Timeout;
+  desk?: RelayLeg;
+  answered?: () => void;
+}
+const hosted = new Map<string, Hosted>();
+const answerWithinMs = Number(process.env.ANSWER_WITHIN_MS ?? 30_000);
+
+function startHosted(sessionId: string, language: string, customerLanguage: string, brief: string): void {
+  const place = hostedDirectory(language);
+  const feed = live.get(sessionId);
+  const watcher = feed && watch(feed, "restaurant", language);
+  const log = `logs/${sessionId}.jsonl`;
+  const h = { language, ringing: false } as Hosted;
+  const noAnswer = (within: number) => {
+    clearTimeout(h.missed);
+    h.missed = setTimeout(() => {
+      h.ringing = false;
+      session.businessFailed("no-answer");
+    }, within);
+  };
+  const session: InterpreterSession = (h.session = new InterpreterSession({
+    id: sessionId,
+    llm,
+    system: interpreterPrompt(place),
+    directory: place,
+    // Dialing rings the visitor's page. The call itself is placed by their browser when they answer.
+    dialer: {
+      async dial(): Promise<void> {
+        if (h.desk) return session.businessConnected(h.desk);
+        h.ringing = true;
+        noAnswer(answerWithinMs);
+      },
+    },
+    settleMs: 120,
+    silenceMs: 12_000,
+    callerLanguage: customerLanguage,
+    onTranscript: (e) => {
+      logLine(log, e);
+      watcher?.onTranscript(e);
+    },
+    onStatus: (s) => watcher?.onStatus(s),
+    onInterrupted: (party, heard) => watcher?.onInterrupted(party, heard),
+    onEnded: () => {
+      clearTimeout(cutoff);
+      clearTimeout(h.missed);
+      limits.end(sessionId);
+      sessions.delete(sessionId);
+      hosted.delete(sessionId);
+      h.desk?.hangup();
+    },
+  }));
+  const cutoff = setTimeout(() => session.finish("time limit reached"), limits.maxSessionMinutes * 60_000);
+  h.answered = () => {
+    // They pressed Answer: the call is on its way, and gets a little time to arrive.
+    if (h.ringing) noAnswer(20_000);
+  };
+  hosted.set(sessionId, h);
+  sessions.set(sessionId, session);
+  limits.begin(sessionId);
+  session.start(new SimulatedCaller(llm, customerPrompt(customerLanguage, brief, place[0]!.name), customerLanguage));
+}
+
+app.post("/host/start", async (req, reply) => {
+  const access = admit(req);
+  if (access === "blocked") return reply.code(429).send({ error: "Too many wrong codes from here. Please try again in an hour." });
+  if (access !== "ok") return reply.code(401).send({ error: "That access code is not right.", locked: true });
+  const { view, lang, other, customer } = (req.body ?? {}) as Record<string, string | undefined>;
+  const busy = { error: "The demo line is busy right now. Please try again later." };
+  // Counted like a call from the same address, though none has been placed yet.
+  if (!limits.allow() || !limits.allowSource(`ip:${visitor(req)}`)) return reply.code(429).send(busy);
+  // The feed id the page was given with its token is the only way in, and works once.
+  if (!live.claim(view)) return reply.code(409).send({ error: "That line was already opened. Please start again." });
+  if (!limits.reserve(view!)) return reply.code(429).send(busy);
+  const desk = pick(lang) ?? "en-US";
+  startHosted(view!, desk, pick(other) ?? (desk === "zh-TW" ? "en-US" : "zh-TW"), customerBrief(customer));
+  return { ok: true };
+});
+
 app.get<{ Params: { id: string } }>("/ws/live/:id", { websocket: true }, (ws, req) => {
   const feed = live.get(req.params.id);
   if (!feed) return ws.close(1008, "unknown call");
   const stop = feed.subscribe((e) => ws.send(JSON.stringify(e)));
-  ws.on("close", stop);
+  let host = false;
+  ws.on("close", () => {
+    stop();
+    // The page that opened the line has gone, with no call up: nobody is left to answer the phone.
+    const h = hosted.get(req.params.id);
+    if (host && h && !h.desk) h.session.finish("visitor left");
+  });
+  // What the page of a visitor playing the restaurant says here: that it is the one that opened the
+  // line, that they picked up their ringing phone, or that they closed the line.
+  ws.on("message", (data) => {
+    const h = hosted.get(req.params.id);
+    const said = String(data).slice(0, 16);
+    if (said === "host") host = true;
+    else if (said === "answer") h?.answered?.();
+    else if (said === "close" && host) h?.session.finish("visitor left");
+  });
 });
 
 /**
@@ -473,52 +581,17 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
     // The business line gets its own recording below, one the page can play back.
     if (role !== "business") record(msg.callSid);
     if (role === "desk") {
-      const choice = takeChoice(sessionId);
-      if (!choice || !language) return ws.close(1008, "unknown session");
-      const desk = (leg = new RelayLeg("business", ws, [language]));
+      const h = hosted.get(sessionId);
+      if (!h || !h.ringing || h.desk) return ws.close(1008, "not ringing");
+      const desk = (leg = new RelayLeg("business", ws, [h.language]));
       desk.pauseMs = humanDeskPauseMs;
-      const place = hostedDirectory(language);
-      const customerLanguage = choice.other ?? "zh-TW";
-      const feed = live.get(sessionId);
-      const watcher = feed && watch(feed, "restaurant", language);
-      const log = `logs/${sessionId}.jsonl`;
-      let rung = false;
-      const session = new InterpreterSession({
-        id: sessionId,
-        llm,
-        system: interpreterPrompt(place),
-        directory: place,
-        // Nothing to dial: the visitor is already on the line, waiting for it to ring.
-        dialer: {
-          async dial() {
-            rung = true;
-            session.businessConnected(desk);
-          },
-        },
-        settleMs: 120,
-        silenceMs: 25_000,
-        callerLanguage: customerLanguage,
-        onTranscript: (e) => {
-          logLine(log, e);
-          watcher?.onTranscript(e);
-        },
-        onStatus: (s) => watcher?.onStatus(s),
-      onInterrupted: (party, heard) => watcher?.onInterrupted(party, heard),
-        onEnded: () => {
-          clearTimeout(cutoff);
-          limits.end(sessionId);
-          sessions.delete(sessionId);
-          desk.hangup();
-        },
-      });
-      const cutoff = setTimeout(() => session.finish("time limit reached"), limits.maxSessionMinutes * 60_000);
-      // If the visitor leaves before their phone has rung, there is nobody to call.
+      clearTimeout(h.missed);
+      h.ringing = false;
+      h.desk = desk;
       ws.on("close", () => {
-        if (!rung) session.finish("visitor left");
+        if (h.desk === desk) h.desk = undefined;
       });
-      sessions.set(sessionId, session);
-      limits.begin(sessionId);
-      session.start(new SimulatedCaller(llm, customerPrompt(customerLanguage, choice.brief, place[0]!.name), customerLanguage));
+      h.session.businessConnected(desk);
       return;
     }
     if (role === "business") {
@@ -547,7 +620,8 @@ app.get("/ws/relay", { websocket: true }, (ws, req) => {
       dialer,
       settleMs: 120,
       // Long enough for the other side to hear the question and say a full answer.
-      silenceMs: 25_000,
+      silenceMs: 12_000,
+      callerKeepAliveMs: 18_000,
       callerLanguage: language,
       onTranscript: (e) => {
         logLine(log, e);

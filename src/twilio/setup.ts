@@ -39,7 +39,7 @@ async function pointNumber(number: string | undefined, path: string) {
 }
 
 await pointNumber(process.env.TWILIO_INTERPRETER_NUMBER, "/twiml/inbound");
-await pointNumber(process.env.TWILIO_RESTAURANT_NUMBER, "/twiml/demo/moon_rabbit");
+await pointNumber(process.env.TWILIO_RESTAURANT_NUMBER, "/twiml/demo/sunshine_kitchen");
 await pointNumber(process.env.TWILIO_CLINIC_NUMBER, "/twiml/demo/paper_crane_clinic");
 
 const apps = await client.applications.list({ friendlyName: APP_NAME });

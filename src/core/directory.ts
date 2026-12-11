@@ -16,8 +16,8 @@ export function directory(
   const mandarin = restaurantLanguage.toLowerCase().startsWith("zh");
   return [
     {
-      id: "moon_rabbit",
-      name: "Moon Rabbit Kitchen (月兔小館)",
+      id: "sunshine_kitchen",
+      name: "Sunshine Kitchen (陽光餐廳)",
       description: mandarin
         ? "A small Taiwanese restaurant in Taipei. Takes reservations by phone only. The staff speak Mandarin."
         : "A small Taiwanese restaurant. Takes reservations by phone only.",
