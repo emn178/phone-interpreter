@@ -10,6 +10,8 @@ export interface TranscriptEntry {
   lang?: string;
   /** For the agent's words: how long until they start playing, when earlier words are still being spoken. */
   delayMs?: number;
+  /** Set when the listener cut this line off: the part of it they heard, which may be nothing. */
+  cut?: string;
 }
 
 /** Where the job stands, for anything that shows the call as it happens. */
@@ -76,6 +78,11 @@ export class InterpreterSession {
   private turnSpokeTo = new Set<Party>();
   /** Which line the pending "nothing was caught" follow-up is for. */
   private interruptFrom?: Party;
+  private interruptHeard = "";
+  /** What the reply being written has said to each line since that line's last finished utterance. */
+  private speaking: Partial<Record<Party, string>> = {};
+  /** An interruption that landed on a line still being written, to be recorded with that line. */
+  private cutNext: Partial<Record<Party, string>> = {};
   /** The next reply starts no sooner than this, so a sentence split by the recogniser can arrive whole. */
   private notBefore = 0;
 
@@ -135,6 +142,7 @@ export class InterpreterSession {
         if (this.ended) return;
         this.nudges = 0;
         clearTimeout(this.interruptTimer);
+        this.interruptFrom = undefined;
         if (who === "caller" && lang) this.callerLang = lang;
         const code = who === "caller" ? this.callerLang : (lang ?? this.businessLang);
         this.log(who, text, code);
@@ -144,6 +152,8 @@ export class InterpreterSession {
         this.event(`[${who}, ${code}] ${text}`, true, opener ? this.opts.openerWaitMs ?? 5000 : undefined);
       },
       onSpeaking: () => {
+        // Words are on their way after an interruption: keep waiting for them rather than following up.
+        if (this.interruptFrom === who && !this.ended) this.followUpInterrupt(who);
         // Someone in the middle of a sentence has not gone quiet. Without this, a caller who started
         // talking as soon as the greeting ended was asked "are you still there?" mid-sentence.
         if (this.ended || this.running) return;
@@ -153,30 +163,35 @@ export class InterpreterSession {
       },
       onInterrupt: (heard) => {
         this.log("system", `${who} interrupted`);
-        this.opts.onInterrupted?.(who, heard);
+        // The line being cut may not be in the transcript yet: a line is recorded when it is finished,
+        // and this one is still being written. Marking "the last line shown" would strike out the one
+        // before it, which was heard in full. So the mark travels with the line itself.
+        if (this.speaking[who]) this.cutNext[who] = heard;
+        else this.opts.onInterrupted?.(who, heard);
         // Stop producing words nobody will hear. What they said arrives next as speech. A reply that is
         // going to the other line carries on: a noise on this one is no reason to leave that person unanswered.
         if (this.turnSpokeTo.has(who) || !this.turnSpokeTo.size) this.abort?.abort();
         this.event(`[system] The ${who} started talking over you. They heard only: "${heard}"`, false);
-        // If no words follow (a cough, a clipped syllable), do not leave the line dead. The wait has
-        // to outlast a long sentence, or the agent asks "say again?" while the person is still talking.
-        clearTimeout(this.interruptTimer);
-        this.interruptFrom = who;
-        this.interruptTimer = setTimeout(() => {
-          if (!this.legs[who]) return;
-          this.event(`[system] The ${who} cut in but nothing they said was caught. Ask them, in a few words, to say it again.`, true, undefined, false);
-        }, this.opts.interruptGraceMs ?? 15_000);
+        // If no words follow (a cough, an echo, a clipped syllable), do not leave the line dead.
+        this.interruptHeard = heard;
+        this.followUpInterrupt(who);
       },
       onDigit: (digit) => {
         this.nudges = 0;
-        if (this.interruptFrom === who) clearTimeout(this.interruptTimer);
+        if (this.interruptFrom === who) {
+          clearTimeout(this.interruptTimer);
+          this.interruptFrom = undefined;
+        }
         this.log("system", `${who} pressed ${digit}`);
         this.event(`[system] The ${who} pressed ${digit}.`);
       },
       onClosed: (reason) => {
         const held = this.legs[who] !== undefined;
         delete this.legs[who];
-        if (this.interruptFrom === who) clearTimeout(this.interruptTimer);
+        if (this.interruptFrom === who) {
+          clearTimeout(this.interruptTimer);
+          this.interruptFrom = undefined;
+        }
         if (who === "business" && held) this.status("business_ended");
         if (this.ended) return;
         if (who === "caller") {
@@ -197,6 +212,29 @@ export class InterpreterSession {
         }
       },
     });
+  }
+
+  /**
+   * After an interruption, wait for the words that should follow. Each sign that the person is
+   * still talking restarts the wait, so it can be short: a fixed wait had to outlast a long
+   * sentence, which left fifteen seconds of dead air when the "interruption" was only a noise.
+   */
+  private followUpInterrupt(who: Party): void {
+    clearTimeout(this.interruptTimer);
+    this.interruptFrom = who;
+    this.interruptTimer = setTimeout(() => {
+      this.interruptFrom = undefined;
+      if (!this.legs[who]) return;
+      const heard = this.interruptHeard.trim();
+      this.event(
+        heard
+          ? `[system] The ${who} cut in after hearing only "${heard}", and then said nothing that was caught. It may have been a noise. Carry on from there in a few words.`
+          : `[system] Something on the ${who}'s line cut your last words off before any of them were heard, and the ${who} has said nothing since. It was probably a noise. Say those words again now, as if for the first time.`,
+        true,
+        undefined,
+        false,
+      );
+    }, this.opts.interruptGraceMs ?? 3000);
   }
 
   /**
@@ -286,6 +324,7 @@ export class InterpreterSession {
     let raw = "";
     const actions: Array<{ name: string; arg: string }> = [];
     const spoken: Partial<Record<Party, string>> = {};
+    this.speaking = spoken;
     const parser = new DirectiveParser((d) => this.route(d, spoken, actions));
     try {
       for await (const chunk of this.opts.llm.stream(this.opts.system, this.history, abort.signal)) {
@@ -341,7 +380,9 @@ export class InterpreterSession {
         (spoken[d.to] ?? "").trim(),
         d.to === "caller" ? this.callerLang : this.businessLang,
         this.startsIn[d.to],
+        this.cutNext[d.to],
       );
+      delete this.cutNext[d.to];
       spoken[d.to] = "";
     }
   }
@@ -430,8 +471,17 @@ export class InterpreterSession {
     return new Promise((resolve) => this.idleWaiters.push(resolve));
   }
 
-  private log(who: TranscriptEntry["who"], text: string, lang?: string, delayMs = 0): void {
-    if (text) this.opts.onTranscript?.({ at: Date.now(), who, text, ...(lang ? { lang } : {}), ...(delayMs > 0 ? { delayMs: Math.round(delayMs) } : {}) });
+  private log(who: TranscriptEntry["who"], text: string, lang?: string, delayMs = 0, cut?: string): void {
+    if (text) {
+      this.opts.onTranscript?.({
+        at: Date.now(),
+        who,
+        text,
+        ...(lang ? { lang } : {}),
+        ...(delayMs > 0 ? { delayMs: Math.round(delayMs) } : {}),
+        ...(cut !== undefined ? { cut } : {}),
+      });
+    }
   }
 
   private status(state: SessionStatus["state"]): void {

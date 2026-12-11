@@ -339,3 +339,62 @@ test("stops a call that is still ringing when the caller hangs up", async () => 
   assert.equal(session.isEnded, true);
   assert.deepEqual(cancelled, ["s3"]);
 });
+
+test("a cut that lands on a line still being written is recorded with that line, not the one before", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const cuts: string[] = [];
+  const llm = new ScriptedLlm([
+    "@caller Hello, how can I help?\n",
+    async function* (signal) {
+      yield "@caller Sure, I can call them. What name ";
+      await gate;
+      if (!signal?.aborted) yield "should I give?\n";
+    },
+    "@caller Sure, I can call them. What name should I give?\n",
+  ]);
+  const caller = new FakeLeg("caller");
+  const transcript: TranscriptEntry[] = [];
+  const session = new InterpreterSession({
+    id: "s4", llm, system: "sys", directory, dialer: { async dial() {} },
+    interruptGraceMs: 30,
+    onTranscript: (e) => transcript.push(e),
+    onInterrupted: (party, heard) => cuts.push(`${party}:${heard}`),
+  });
+  session.start(caller);
+  await session.idle();
+  caller.handlers.onPrompt("ask about Monday", "en-US");
+  await new Promise((r) => setTimeout(r, 10));
+  // A noise: nothing of the reply was heard, and no words follow.
+  caller.handlers.onInterrupt("");
+  release();
+  await new Promise((r) => setTimeout(r, 80));
+  await session.idle();
+  const said = transcript.filter((e) => e.who === "agent->caller");
+  assert.equal(said[0]!.cut, undefined);
+  assert.equal(said[1]!.cut, "");
+  assert.deepEqual(cuts, []);
+  // It does not wait long, and it says the lost words again.
+  assert.match(llm.seen[2]!.at(-1)!.content, /cut your last words off before any of them were heard/);
+  assert.equal(caller.heard.at(-1), "Sure, I can call them. What name should I give?");
+  session.finish("test over");
+});
+
+test("while the person who cut in is still talking, the follow-up waits", async () => {
+  const llm = new ScriptedLlm(["@caller Hello, how can I help?\n", "@caller Of course.\n"]);
+  const caller = new FakeLeg("caller");
+  const session = new InterpreterSession({ id: "s5", llm, system: "sys", directory, dialer: { async dial() {} }, interruptGraceMs: 40 });
+  session.start(caller);
+  await session.idle();
+  caller.handlers.onInterrupt("Hello,");
+  for (let i = 0; i < 5; i++) {
+    await new Promise((r) => setTimeout(r, 20));
+    caller.handlers.onSpeaking?.();
+  }
+  assert.equal(llm.seen.length, 1);
+  caller.handlers.onPrompt("I need a table", "en-US");
+  await session.idle();
+  assert.equal(llm.seen.length, 2);
+  assert.doesNotMatch(llm.seen[1]!.at(-1)!.content, /noise/);
+  session.finish("test over");
+});

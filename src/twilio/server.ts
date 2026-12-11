@@ -132,6 +132,8 @@ const takeDeskLanguage = (id: string, fallback: string): string => {
   while (waiting.length && Date.now() - waiting[0]!.at > 60_000) waiting.shift();
   return waiting.shift()?.language ?? fallback;
 };
+/** Optional: "medium" or "low" makes it harder for noise or echo on a person's line to cut the agent off. */
+const humanSensitivity = process.env.HUMAN_INTERRUPT_SENSITIVITY || undefined;
 /** A person answering takes shorter breaths between sentences than the scripted desk. */
 const humanDeskPauseMs = Number(process.env.HUMAN_DESK_PAUSE_MS ?? 1200);
 const callerRelay = (params: Record<string, string>, language?: string) =>
@@ -139,6 +141,7 @@ const callerRelay = (params: Record<string, string>, language?: string) =>
     ? fixedRelay("/ws/relay", language, { ...params, language })
     : relayTwiml({
         speechTimeoutMs,
+        interruptSensitivity: humanSensitivity,
         wsUrl: `${wsBase}/ws/relay`,
         params,
         transcriptionLanguage: process.env.CALLER_TRANSCRIPTION_LANGUAGE ?? "multi",
@@ -211,6 +214,8 @@ const fixedRelay = (path: string, language: string, params: Record<string, strin
   relayTwiml({
     interruptible,
     speechTimeoutMs,
+    // Only lines with a person on them: the two machines never echo each other.
+    interruptSensitivity: params.role === "caller" || params.role === "desk" ? humanSensitivity : undefined,
     wsUrl: `${wsBase}${path}`,
     params,
     transcriptionLanguage: language,
@@ -409,6 +414,8 @@ function watch(feed: LiveFeed, flow: Flow, readerLanguage = "en-US") {
     const id = feed.nextLineId();
     if (e.who !== "system") feed.push({ type: "line", id, who: e.who, text: e.text, lang: e.lang });
     if (e.who.startsWith("agent")) lastShown[side] = id;
+    // This line was cut off while it was still being written; the mark is its own, not the previous line's.
+    if (e.cut !== undefined) feed.push({ type: "cut", id, heard: e.cut });
     if (side === theirs && e.lang && !sameLanguage(e.lang, reader)) {
       translate(llm, e.text, reader, dir.map((d) => d.name))
         .then((text) => text && feed.push({ type: "translation", id, text }))
@@ -421,7 +428,8 @@ function watch(feed: LiveFeed, flow: Flow, readerLanguage = "en-US") {
       if (e.who === "system") return;
       if (flow === "customer" && e.who === "caller" && e.lang) reader = e.lang;
       const side = e.who === "business" || e.who === "agent->business" ? "business" : "caller";
-      if (!e.delayMs) return show(e, side);
+      // A line that was cut is shown at once: whatever it was queued behind has stopped playing.
+      if (!e.delayMs || e.cut !== undefined) return show(e, side);
       const timer = setTimeout(() => {
         waiting[side].delete(timer);
         show(e, side);

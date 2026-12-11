@@ -14,6 +14,11 @@ export interface RelayTwimlOptions {
   speechTimeoutMs?: number;
   /** Whether the person on the line can cut the agent off. Defaults to yes. */
   interruptible?: boolean;
+  /**
+   * How easily speech on the line stops the agent: "high" (Twilio's default), "medium" or "low".
+   * A browser call on loudspeakers can hear the agent itself and cut it off at the first word.
+   */
+  interruptSensitivity?: string;
   /** Words the speech recogniser should expect, such as business names. */
   hints?: string[];
   /** Overrides the voice for a single-language line. */
@@ -48,6 +53,7 @@ export function relayTwiml(o: RelayTwimlOptions): string {
     ...(o.speechTimeoutMs ? { speechTimeout: String(o.speechTimeoutMs) } : {}),
     // Needed to end turns ourselves and to keep the last words before a hang-up (see RelayLeg).
     partialPrompts: "true",
+    ...(o.interruptSensitivity ? { interruptSensitivity: o.interruptSensitivity } : {}),
     ...(o.hints?.length ? { hints: o.hints.join(",") } : {}),
   };
   const attrText = Object.entries(attrs)
