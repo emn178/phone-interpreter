@@ -256,6 +256,18 @@ export class InterpreterSession {
     this.event(`[system] The call to the business did not connect (${reason}).`);
   }
 
+  /** A machine picked up, not a person. The line is dropped at once: nobody is there to talk to. */
+  businessVoicemail(): void {
+    if (this.dialing) return this.businessFailed("a voicemail answered, not a person");
+    const leg = this.legs.business;
+    if (!leg) return;
+    leg.hangup();
+    delete this.legs.business;
+    this.nudges = 0;
+    this.status("business_failed");
+    this.event("[system] The call to the business was answered by a voicemail machine, not a person, so it was ended. Nobody heard anything you said on that line. Leave no message. Tell the caller the business did not pick up.");
+  }
+
   private attach(leg: CallLeg): void {
     const who = leg.party;
     this.legs[who] = leg;

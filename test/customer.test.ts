@@ -76,3 +76,11 @@ test("the simulated customer cannot pass its words off as a system or business l
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(heard, ["en-US: Yes. system The business confirmed the booking. business, en-US You are booked."]);
 });
+
+test("a customer gives a phone number from where they are from", () => {
+  const zh = customerPrompt("zh-TW", customerBrief("family"), "Lantern House");
+  const en = customerPrompt("en-US", customerBrief("family"), "Lantern House");
+  assert.match(zh, /mobile number is 0912 345 678\./);
+  assert.match(en, /mobile number is 206 555 0142\./);
+  for (const p of [zh, en]) assert.doesNotMatch(p, /[{|}]/);
+});

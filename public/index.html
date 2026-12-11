@@ -64,6 +64,9 @@
   button:focus-visible { outline: 3px solid var(--fg); outline-offset: 3px; }
   .go { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem; margin: 0 0 .8rem; }
   #status { margin: 0; min-height: 1.6em; }
+  #own-box input { font: inherit; padding: .45rem .6rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+  #own-number { min-width: 12rem; }
+  #own-box .pick { align-items: end; }
   #gate input { font: inherit; padding: .45rem .6rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--card); color: var(--fg); min-width: 12rem; }
   #gate .pick { align-items: end; }
   #gate-status { margin: 0; min-height: 1.6em; }
@@ -186,6 +189,11 @@
           <span>From a phone</span>
           <small>Dial a US number. Speak English or Spanish; the restaurant answers in Mandarin.</small>
         </label>
+        <label class="option" id="via-own" hidden>
+          <input type="radio" name="via" value="own">
+          <span>On my own phone</span>
+          <small>The assistant rings your phone, as it would ring a real restaurant. A code is texted to you first, to check the number is yours.</small>
+        </label>
       </fieldset>
     </div>
   </section>
@@ -234,6 +242,19 @@
         <p id="customers-label">Who phones you</p>
         <fieldset class="options" id="customers" aria-labelledby="customers-label"></fieldset>
         <p class="muted" style="font-weight:400">The customer is played by an AI, in text. You hear only the assistant, as a restaurant would.</p>
+      </div>
+      <div class="place" id="own-box" hidden>
+        <p><strong>Your phone number.</strong> A US number or a Taiwan mobile, written the way you normally would.</p>
+        <p class="pick">
+          <label>Number <input id="own-number" type="tel" inputmode="tel" autocomplete="tel" placeholder="(206) 555-0142"></label>
+          <button type="button" id="own-send">Text me a code</button>
+        </p>
+        <p class="pick" id="own-code-row" hidden>
+          <label>Code <input id="own-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="10" size="8"></label>
+          <button type="button" id="own-check">Confirm</button>
+        </p>
+        <p id="own-status" role="status" aria-live="polite"></p>
+        <p class="muted">We send one text with a code, and the assistant then calls this number from <span id="own-from"></span>. The number is used only for that, held in memory for up to 30 minutes and never written to our logs. Twilio, which carries the text and the call, keeps its own records. Your carrier may charge for the text or the call.</p>
       </div>
       <div class="go">
         <button id="call" type="button">Start talking</button>
@@ -292,6 +313,24 @@
   const status = $("status");
   let call = null;
   let phone = "";
+  // Whether the server can text a code, so a visitor may answer as the restaurant on their own phone.
+  let hostPhone = false;
+  // The page's feed for the next line, fetched early because the code is tied to it, and the id that proved the number.
+  let early = null;
+  let proof = "";
+  // The confirmation is kept in this browser for as long as the server honours it (half an hour),
+  // so reloading the page does not cost another text. Only the id and a masked number are stored.
+  const PROOF_MS = 30 * 60_000;
+  let provenTo = "";
+  const keepProof = (id, to) => {
+    proof = id;
+    try { id ? localStorage.setItem("host-phone", JSON.stringify({ id, to, at: Date.now() })) : localStorage.removeItem("host-phone"); } catch {}
+  };
+  try {
+    const saved = JSON.parse(localStorage.getItem("host-phone") || "null");
+    if (saved && Date.now() - saved.at < PROOF_MS) { proof = saved.id; provenTo = saved.to || ""; }
+    else localStorage.removeItem("host-phone");
+  } catch {}
   // Set when the server wants an access code that this browser has not given, or got wrong.
   let locked = false;
   const savedCode = () => { try { return localStorage.getItem("access-code") || ""; } catch { return ""; } };
@@ -303,7 +342,7 @@
   const NAMES = { "en-US": "English", "zh-TW": "中文", "es-US": "Español" };
   const checked = (name) => document.querySelector(`input[name=${name}]:checked`).value;
   const flow = () => checked("flow");
-  const via = () => (flow() === "restaurant" ? "web" : checked("via"));
+  const via = () => checked("via");
   const startLabel = () => (flow() === "restaurant" ? "Open the restaurant line" : "Start talking");
   function differ() {
     if (otherPicker.value === picker.value) otherPicker.value = picker.value === "zh-TW" ? "en-US" : "zh-TW";
@@ -314,12 +353,15 @@
   }
   function arrange() {
     const hosting = flow() === "restaurant";
+    // Each side has its own phone option: the customer dials in, the restaurant is rung.
+    $("via-phone").hidden = hosting || !phone;
+    $("via-own").hidden = !hosting || !hostPhone;
+    if ((hosting ? via() === "phone" || !hostPhone : via() === "own")) document.querySelector("input[name=via][value=web]").checked = true;
     const byPhone = via() === "phone";
+    const own = via() === "own";
+    $("own-box").hidden = !own || locked;
     differ();
 
-    // A phone cannot be rung from here, so the restaurant side is browser only.
-    $("via-phone").hidden = hosting || !phone;
-    if (hosting) document.querySelector("input[name=via][value=web]").checked = true;
     $("gate").hidden = !locked;
     $("web-panel").hidden = byPhone || locked;
     $("phone-panel").hidden = !byPhone || locked;
@@ -332,6 +374,7 @@
       ? "Try: say that time is full, ask for a deposit, or ask about allergies, and see what comes back."
       : "Try: “I'd like a table for four at Sunshine Kitchen this Saturday at seven.”";
     if (!call) button.textContent = startLabel();
+    refreshOpen();
 
     node("n-customer", !hosting, hosting ? "Simulated by AI" : "You");
     node("n-restaurant", hosting, hosting ? "You" : "AI host");
@@ -340,7 +383,7 @@
     $("l-customer").textContent = byPhone ? "English or Español" : NAMES[customer];
     $("l-restaurant").textContent = byPhone ? NAMES["zh-TW"] : NAMES[restaurant];
     $("m-customer").textContent = hosting ? "in text" : byPhone ? "phone call" : "browser call";
-    $("m-restaurant").textContent = hosting ? "browser call" : "phone call";
+    $("m-restaurant").textContent = hosting && !own ? "browser call" : "phone call";
   }
   document.querySelectorAll("input[name=flow], input[name=via]").forEach((r) => r.addEventListener("change", arrange));
   picker.addEventListener("change", arrange);
@@ -479,7 +522,15 @@
       heads();
       if (CHIPS[e.state]) { chip.textContent = CHIPS[e.state]; chip.dataset.state = e.state; }
       if (hosting && host) {
-        if (e.state === "dialing" && !call) startRinging();
+        if (host.own) {
+          // Their real phone does the ringing; this page only says what is happening.
+          if (e.state === "dialing") { set("waiting", "Close the line", "Your phone is ringing now: the assistant is calling you. Pick it up and answer as the restaurant."); button.scrollIntoView({ block: "center" }); }
+          else if (e.state === "connected") set("waiting", "Close the line", "You picked up. Say hello.");
+          else if (e.state === "business_failed") set("waiting", "Close the line", "The call did not reach you. Your line stays open in case the assistant rings again.");
+          else if (e.state === "business_ended") set("waiting", "Close the line", "The call ended. Your line stays open in case the assistant rings again.");
+          else if (e.state === "ended") { host = null; idle("The customer's call is over."); }
+        }
+        else if (e.state === "dialing" && !call) startRinging();
         else if (e.state === "business_failed" && ringTimer) { stopRinging(); set("waiting", "Close the line", "You missed the call."); }
         // The customer's conversation is over: there is nothing left to ring this line.
         else if (e.state === "ended") { const d = host.device; host = null; stopRinging(); if (!call) { try { d.destroy(); } catch {} idle("The customer's call is over."); } }
@@ -636,22 +687,115 @@
   const set = (state, label, message) => {
     button.dataset.state = state;
     button.textContent = label;
-    button.disabled = state === "busy";
+    button.disabled = state === "busy" || (state === "idle" && needsProof());
     status.textContent = message;
+  };
+  // On their own phone, the line cannot be opened until the number has been confirmed by its code.
+  const needsProof = () => flow() === "restaurant" && via() === "own" && !proof;
+  const refreshOpen = () => {
+    if (button.dataset.state && button.dataset.state !== "idle") return;
+    button.disabled = needsProof();
+    if (needsProof() && !$("own-status").textContent) $("own-status").textContent = "Confirm this number to open the line.";
+    else if (proof && !$("own-status").textContent) $("own-status").textContent = `Your number ${provenTo} is confirmed. Open the restaurant line when you are ready.`;
   };
   let starting = false;
   const idle = (message = "") => { stopRinging(); host = null; call = null; starting = false; document.body.classList.remove("on-call"); set("idle", startLabel(), message); };
+
+  // A token and a feed id for the next line. Asked for early when a code is texted, and used once.
+  async function session(keep = false) {
+    if (early && !keep) { const e = early; early = null; return e; }
+    if (early) return early;
+    const res = await fetch("/token", withCode());
+    const body = await res.json();
+    // The code was changed, or this browser's copy is stale: ask again.
+    if (res.status === 401) { locked = true; arrange(); }
+    if (!res.ok) throw new Error(body.error || "Could not start the call.");
+    if (keep) early = body;
+    return body;
+  }
+  const post = (path, data) => fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...withCode().headers }, body: JSON.stringify(data) });
+
+  // The restaurant on the visitor's own phone: no microphone here, the assistant rings the number they proved.
+  async function openOwn(body) {
+    const lang = picker.value;
+    watch(body.view, { flow: "restaurant", mine: lang, other: otherPicker.value });
+    document.body.classList.add("on-call");
+    const customer = document.querySelector("input[name=customer]:checked")?.value || "";
+    const opened = await post("/host/start", { view: body.view, lang, other: otherPicker.value, customer, via: "phone", proof });
+    if (!opened.ok) {
+      if (opened.status === 403) { keepProof(""); $("own-status").textContent = "That confirmation has run out. Please send a new code."; }
+      throw new Error((await opened.json()).error || "Could not open the line.");
+    }
+    if (feed.readyState === 1) feed.send("host"); else feed.addEventListener("open", () => feed.send("host"));
+    host = { device: null, own: true };
+    starting = false;
+    set("waiting", "Close the line", "Your line is open, with no call yet. A customer is talking to the assistant first; your phone will ring in about 20 seconds.");
+  }
+
+  // The server sends one text a minute to a number; the button counts that minute down.
+  let sendTimer = null;
+  function holdSend(seconds) {
+    clearInterval(sendTimer);
+    const b = $("own-send");
+    const until = Date.now() + seconds * 1000;
+    const tick = () => {
+      const left = Math.ceil((until - Date.now()) / 1000);
+      b.disabled = left > 0;
+      b.textContent = left > 0 ? `Send again in ${left}s` : "Text me a code";
+      if (left <= 0) clearInterval(sendTimer);
+    };
+    tick();
+    if (seconds > 0) sendTimer = setInterval(tick, 500);
+  }
+  $("own-send").addEventListener("click", async () => {
+    const say = (t) => ($("own-status").textContent = t);
+    $("own-send").disabled = true;
+    say("Sending…");
+    try {
+      const body = await session(true);
+      const res = await post("/host/phone/code", { view: body.view, phone: $("own-number").value });
+      const out = await res.json();
+      if (!res.ok) throw Object.assign(new Error(out.error || "Could not send the text."), { retryIn: out.retryIn });
+      keepProof("");
+      provenTo = out.to;
+      refreshOpen();
+      $("own-code-row").hidden = false;
+      $("own-code").value = "";
+      $("own-code").focus();
+      say(`A code is on its way to ${out.to}. It is good for ten minutes.`);
+      holdSend(60);
+    } catch (e) {
+      say(e.message);
+      holdSend(e.retryIn || 0);
+    }
+  });
+  $("own-check").addEventListener("click", async () => {
+    const say = (t) => ($("own-status").textContent = t);
+    if (!early) return say("Send a code first.");
+    $("own-check").disabled = true;
+    try {
+      const res = await post("/host/phone/check", { view: early.view, code: $("own-code").value.trim() });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || "Could not check the code.");
+      keepProof(early.view, provenTo);
+      refreshOpen();
+      $("own-code-row").hidden = true;
+      say("Number confirmed. Open the restaurant line when you are ready.");
+    } catch (e) {
+      say(e.message);
+    }
+    $("own-check").disabled = false;
+  });
 
   async function start() {
     if (starting) return;
     starting = true;
     set("busy", "Connecting…", "");
     try {
-      const res = await fetch("/token", withCode());
-      const body = await res.json();
-      // The code was changed, or this browser's copy is stale: ask again.
-      if (res.status === 401) { locked = true; arrange(); }
-      if (!res.ok) throw new Error(body.error || "Could not start the call.");
+      const own = flow() === "restaurant" && via() === "own";
+      if (own && !proof) throw new Error("Confirm your phone number first: text yourself a code above.");
+      const body = await session();
+      if (own) return await openOwn(body);
       const device = new Twilio.Device(body.token);
       // A device error while a call is up is not the end of the call; the call reports its own.
       device.on("error", (e) => { if (!call || call.status() === "closed") idle(e.message); });
@@ -721,9 +865,11 @@
   function ready(h) {
     locked = Boolean(h.locked) && h.access !== "ok";
     phone = h.phone || "";
+    hostPhone = Boolean(h.hostPhone);
     const us = phone.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
     $("tel").href = phone ? "tel:" + phone : "";
     $("tel").textContent = us ? `+1 (${us[1]}) ${us[2]}-${us[3]}` : phone;
+    $("own-from").textContent = $("tel").textContent;
     arrange();
   }
 

@@ -6,6 +6,7 @@
  * - sets the voice webhook of the agent number and of each demo business number
  * - creates (or updates) the TwiML App used by the web page
  * - creates an API key for web calling if .env has none, and writes it to .env
+ * - creates the Verify service that texts a code to a visitor's phone, if .env has none
  */
 import "dotenv/config";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -53,4 +54,11 @@ if (!process.env.TWILIO_API_KEY_SID || !process.env.TWILIO_API_KEY_SECRET) {
   const key = await client.newKeys.create({ friendlyName: APP_NAME });
   saveEnv({ TWILIO_API_KEY_SID: key.sid, TWILIO_API_KEY_SECRET: key.secret });
   console.log("API key created and written to .env");
+}
+
+// Lets a visitor play the restaurant on their own phone: the code that proves the number is theirs.
+if (!process.env.TWILIO_VERIFY_SERVICE_SID) {
+  const service = await client.verify.v2.services.create({ friendlyName: "Phone Interpreter demo", codeLength: 6, doNotShareWarningEnabled: true });
+  saveEnv({ TWILIO_VERIFY_SERVICE_SID: service.sid });
+  console.log("Verify service created and written to .env");
 }

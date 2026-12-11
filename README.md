@@ -95,6 +95,8 @@ npm test
 
 The demo restaurant's number is answered by an AI front desk. Only the agent's own number may ring it.
 
+A visitor playing the restaurant can also answer on their own phone. The number has to be proved first: a code is texted to it (Twilio Verify, set up by `npm run setup`), and the agent rings only a number whose code came back from the same page. Only US and Taiwan mobiles are accepted, texts are capped per address, per number and per day, a phone is rung at most three times an hour, and numbers are held in memory only and never logged.
+
 ### Settings worth knowing
 
 | Setting | What it does |

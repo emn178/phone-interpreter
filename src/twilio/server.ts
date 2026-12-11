@@ -25,6 +25,7 @@ import { businessPrompt, customerBrief, customerPrompt, CUSTOMERS, interpreterPr
 import { InterpreterSession, type SessionStatus, type TranscriptEntry } from "../core/session.ts";
 import { SoloAgent } from "../core/solo.ts";
 import { AccessGate } from "./access.ts";
+import { HostPhones, maskPhone, normalizePhone } from "./hostPhone.ts";
 import { UsageLimits } from "./limits.ts";
 import { LiveHub, type Flow, type LiveFeed } from "./live.ts";
 import { RelayLeg, type RelayInbound } from "./relayLeg.ts";
@@ -281,7 +282,7 @@ app.get("/health", async (req) => {
     sessions: sessions.size,
     locked: gate.locked,
     access,
-    ...(access === "ok" ? { phone: interpreterNumber } : {}),
+    ...(access === "ok" ? { phone: interpreterNumber, hostPhone: Boolean(verifySid) } : {}),
     customers: CUSTOMERS.map(({ id, title, summary }) => ({ id, title, summary })),
   };
 });
@@ -405,20 +406,33 @@ interface Hosted {
   missed?: NodeJS.Timeout;
   desk?: RelayLeg;
   answered?: () => void;
+  /** Set when the visitor answers on their own phone: the number they proved with a text. Never logged. */
+  phone?: string;
+  /** The call placed to that phone. */
+  callSid?: string;
 }
 const hosted = new Map<string, Hosted>();
+/** Texting a code needs a Twilio Verify service (npm run setup makes one). Without it the phone option is not offered. */
+const verifySid = process.env.TWILIO_VERIFY_SERVICE_SID;
+const hostPhones = new HostPhones();
 const answerWithinMs = Number(process.env.ANSWER_WITHIN_MS ?? 30_000);
 
-function startHosted(sessionId: string, language: string, customerLanguage: string, brief: string): void {
+function startHosted(sessionId: string, language: string, customerLanguage: string, brief: string, phone?: string): void {
   const place = hostedDirectory(language);
   const feed = live.get(sessionId);
   const watcher = feed && watch(feed, "restaurant", language);
   const log = `logs/${sessionId}.jsonl`;
-  const h = { language, ringing: false } as Hosted;
+  const h = { language, ringing: false, phone } as Hosted;
+  const stopRinging = () => {
+    const sid = h.callSid;
+    h.callSid = undefined;
+    if (sid && !h.desk) client.calls(sid).update({ status: "completed" }).catch(() => {});
+  };
   const noAnswer = (within: number) => {
     clearTimeout(h.missed);
     h.missed = setTimeout(() => {
       h.ringing = false;
+      stopRinging();
       session.businessFailed("no-answer");
     }, within);
   };
@@ -432,7 +446,32 @@ function startHosted(sessionId: string, language: string, customerLanguage: stri
       async dial(): Promise<void> {
         if (h.desk) return session.businessConnected(h.desk);
         h.ringing = true;
-        noAnswer(answerWithinMs);
+        if (!h.phone) return noAnswer(answerWithinMs);
+        // Their own phone, proven by a text: ring it from the assistant's number, as a restaurant would be rung.
+        noAnswer(answerWithinMs + 15_000);
+        try {
+          const placed = await client.calls.create({
+            to: h.phone,
+            from: interpreterNumber,
+            twiml: fixedRelay("/ws/relay", language, { role: "desk", sessionId, language }),
+            timeout: Math.round(answerWithinMs / 1000),
+            timeLimit: limits.maxSessionMinutes * 60,
+            // Twilio listens to how the call is answered while it goes ahead, and reports a machine within a few
+            // seconds: the assistant must not talk into somebody's voicemail.
+            machineDetection: "Enable",
+            asyncAmd: "true",
+            asyncAmdStatusCallback: `${baseUrl}/amd/${sessionId}`,
+            asyncAmdStatusCallbackMethod: "POST",
+          });
+          h.callSid = placed.sid;
+          // The line may have been closed while Twilio was placing the call.
+          if (!hosted.has(sessionId)) stopRinging();
+        } catch (e) {
+          clearTimeout(h.missed);
+          h.ringing = false;
+          console.error(`could not ring ${maskPhone(h.phone)}: ${(e as Error).message.replace(/\+\d{6,}/g, "(number)")}`);
+          throw e;
+        }
       },
     },
     settleMs: 120,
@@ -447,6 +486,7 @@ function startHosted(sessionId: string, language: string, customerLanguage: stri
     onEnded: () => {
       clearTimeout(cutoff);
       clearTimeout(h.missed);
+      stopRinging();
       limits.end(sessionId);
       sessions.delete(sessionId);
       hosted.delete(sessionId);
@@ -468,15 +508,69 @@ app.post("/host/start", async (req, reply) => {
   const access = admit(req);
   if (access === "blocked") return reply.code(429).send({ error: "Too many wrong codes from here. Please try again in an hour." });
   if (access !== "ok") return reply.code(401).send({ error: "That access code is not right.", locked: true });
-  const { view, lang, other, customer } = (req.body ?? {}) as Record<string, string | undefined>;
+  const { view, lang, other, customer, via, proof } = (req.body ?? {}) as Record<string, string | undefined>;
   const busy = { error: "The demo line is busy right now. Please try again later." };
+  // On their own phone: only the number this very page proved with a text, and that number only a few times an hour.
+  const phone = via === "phone" ? hostPhones.provenBy(proof ?? "") : undefined;
+  if (via === "phone" && !phone) return reply.code(403).send({ error: "That phone number has not been confirmed. Please send a new code." });
+  if (phone && !limits.allowSource(`host-tel:${phone}`, Date.now(), 3)) return reply.code(429).send({ error: "That phone has been rung a few times already. Please try again in an hour." });
   // Counted like a call from the same address, though none has been placed yet.
   if (!limits.allow() || !limits.allowSource(`ip:${visitor(req)}`)) return reply.code(429).send(busy);
   // The feed id the page was given with its token is the only way in, and works once.
   if (!live.claim(view)) return reply.code(409).send({ error: "That line was already opened. Please start again." });
   if (!limits.reserve(view!)) return reply.code(429).send(busy);
   const desk = pick(lang) ?? "en-US";
-  startHosted(view!, desk, pick(other) ?? (desk === "zh-TW" ? "en-US" : "zh-TW"), customerBrief(customer));
+  startHosted(view!, desk, pick(other) ?? (desk === "zh-TW" ? "en-US" : "zh-TW"), customerBrief(customer), phone);
+  return { ok: true };
+});
+
+/**
+ * Texts a code to the phone a visitor wants to answer on. The assistant only ever rings a number whose
+ * code came back from the same page. Every step is limited: per address, per number and per day.
+ */
+app.post("/host/phone/code", async (req, reply) => {
+  if (!verifySid) return reply.code(503).send({ error: "Answering on a phone is not set up on this server." });
+  const access = admit(req);
+  if (access === "blocked") return reply.code(429).send({ error: "Too many wrong codes from here. Please try again in an hour." });
+  if (access !== "ok") return reply.code(401).send({ error: "That access code is not right.", locked: true });
+  const { view, phone: typed } = (req.body ?? {}) as Record<string, string | undefined>;
+  if (!view || !live.get(view)) return reply.code(409).send({ error: "This page is out of date. Please reload it." });
+  const phone = normalizePhone(typed ?? "");
+  if (!phone) return reply.code(400).send({ error: "That does not look like a US number or a Taiwan mobile. Try it like (206) 555-0142 or 0912 345 678." });
+  const slow = { error: "Too many texts for now. Please try again in an hour, or answer in the browser instead." };
+  const now = Date.now();
+  // Checked first, so pressing the button twice does not use up the hour's allowance.
+  const wait = hostPhones.mustWait(phone, visitor(req), now);
+  if (wait) return reply.code(429).send({ error: `A text was sent a moment ago. You can ask for another in ${Math.ceil(wait / 1000)} seconds.`, retryIn: Math.ceil(wait / 1000) });
+  if (!limits.allowSource(`sms-ip:${visitor(req)}`, now, 5) || !limits.allowSource(`sms-to:${phone}`, now, 3) || !hostPhones.allowText(now)) return reply.code(429).send(slow);
+  hostPhones.texted(phone, visitor(req), now);
+  try {
+    await client.verify.v2.services(verifySid).verifications.create({ to: phone, channel: "sms" });
+  } catch (e) {
+    const err = e as { code?: number; status?: number };
+    console.error(`text to ${maskPhone(phone)} not sent: Twilio error ${err.code ?? err.status}`);
+    return reply.code(err.code === 60203 ? 429 : 502).send(err.code === 60203 ? slow : { error: "Could not send a text to that number." });
+  }
+  hostPhones.sent(view, phone, now);
+  return { ok: true, to: maskPhone(phone) };
+});
+
+app.post("/host/phone/check", async (req, reply) => {
+  if (!verifySid) return reply.code(503).send({ error: "Answering on a phone is not set up on this server." });
+  const access = admit(req);
+  if (access !== "ok") return reply.code(401).send({ error: "That access code is not right.", locked: true });
+  const { view, code } = (req.body ?? {}) as Record<string, string | undefined>;
+  if (!/^\d{4,10}$/.test(code ?? "")) return reply.code(400).send({ error: "Enter the code from the text." });
+  const phone = hostPhones.toCheck(view ?? "");
+  if (!phone) return reply.code(410).send({ error: "That code has expired. Please send a new one." });
+  try {
+    const check = await client.verify.v2.services(verifySid).verificationChecks.create({ to: phone, code: code! });
+    if (check.status !== "approved") return reply.code(400).send({ error: "That code is not right." });
+  } catch {
+    // Twilio forgets a code once it has expired or been tried too often.
+    return reply.code(410).send({ error: "That code has expired. Please send a new one." });
+  }
+  hostPhones.approve(view!);
   return { ok: true };
 });
 
@@ -562,6 +656,21 @@ function watch(feed: LiveFeed, flow: Flow, readerLanguage = "en-US") {
 }
 
 /** The outbound call ended without ever reaching our WebSocket (busy, no answer, failed). */
+/** Twilio's verdict on who answered a visitor's phone. A machine ends the call there and then. */
+app.post<{ Params: { id: string } }>("/amd/:id", async (req, reply) => {
+  const body = req.body as Record<string, string>;
+  if (!fromTwilio(req, `${baseUrl}/amd/${req.params.id}`, body)) return reply.code(403).send();
+  const h = hosted.get(req.params.id);
+  if (h && h.callSid === body.CallSid && /^(machine|fax)/.test(body.AnsweredBy ?? "")) {
+    h.callSid = undefined;
+    clearTimeout(h.missed);
+    h.ringing = false;
+    client.calls(body.CallSid!).update({ status: "completed" }).catch(() => {});
+    h.session.businessVoicemail();
+  }
+  return reply.code(204).send();
+});
+
 app.post<{ Params: { id: string } }>("/status/:id", async (req, reply) => {
   const body = req.body as Record<string, string>;
   if (!fromTwilio(req, `${baseUrl}/status/${req.params.id}`, body)) return reply.code(403).send();

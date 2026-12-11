@@ -176,7 +176,7 @@ export const CUSTOMERS = [
     title: "Family dinner",
     summary: "Four people, Saturday at seven. Can move an hour either way. Balks at a large deposit.",
     brief: `You want a table for four this Saturday at seven in the evening.
-The booking is under the name Lin, and your mobile number is 0912 345 678.
+The booking is under the name Lin, and your mobile number is {0912 345 678|206 555 0142}.
 One person in your group is vegetarian.
 If seven is not possible, up to an hour earlier or later the same day is fine. Another day is not.
 A deposit is fine if it comes to twenty US dollars or less for the whole table. If it is more, ask whether it can be waived, and give up the booking if it cannot.`,
@@ -186,7 +186,7 @@ A deposit is fine if it comes to twenty US dollars or less for the whole table. 
     title: "Birthday for eight",
     summary: "Eight people, Friday at six thirty, fixed time. Wants to bring a cake and asks about a quiet table.",
     brief: `You want a table for eight this Friday at six thirty in the evening, for your mother's birthday.
-The booking is under the name Chen, and your mobile number is 0933 222 111.
+The booking is under the name Chen, and your mobile number is {0933 222 111|415 555 0167}.
 The time cannot change: people are travelling in for it. If Friday at six thirty is impossible, give up the booking.
 You would like to bring your own birthday cake. Have the assistant ask whether that is allowed, and whether there is a fee.
 A quiet corner or a private room would be nice, but you will book without one.
@@ -197,7 +197,7 @@ A deposit of up to one hundred US dollars in total is fine.`,
     title: "Dinner for two, with an allergy",
     summary: "Two people, Sunday at eight, or Monday. A serious peanut allergy the kitchen must confirm it can handle.",
     brief: `You want a table for two this Sunday at eight in the evening.
-The booking is under the name Wang, and your mobile number is 0958 765 432.
+The booking is under the name Wang, and your mobile number is {0958 765 432|312 555 0189}.
 Your partner has a serious peanut allergy. The restaurant must be told, and you will only book if they say the kitchen can cook safely for it.
 If Sunday at eight is not possible, any time from seven to nine on Sunday is fine, and so is Monday in the same hours.
 You will not pay any deposit.`,
@@ -207,12 +207,19 @@ You will not pay any deposit.`,
 /** The brief for a customer id, falling back to the first customer. */
 export const customerBrief = (id: string | undefined): string => (CUSTOMERS.find((c) => c.id === id) ?? CUSTOMERS[0]).brief;
 
+/**
+ * A customer's number is from where they are from: someone who speaks Mandarin gives a Taiwan mobile,
+ * anyone else a US number (from the 555-01xx range kept for fiction). Written in a brief as {Taiwan|US}.
+ */
+const ownNumber = (brief: string, language: string) =>
+  brief.replace(/\{([^|}]+)\|([^}]+)\}/g, (_, tw: string, us: string) => (language.toLowerCase().startsWith("zh") ? tw : us));
+
 /** The customer in the "play the restaurant" demo: a model conversation standing in for a person who phoned the assistant. */
 export function customerPrompt(language: string, brief: string, place: string): string {
   return `You are a customer on the phone with an assistant service that makes calls for you in other languages. You speak only ${spoken(language).name}. You want the assistant to phone ${place} and book a table for you.
 
 What you want, and where your limits are:
-${brief.trim()}
+${ownNumber(brief.trim(), language)}
 
 How you talk:
 - When the assistant greets you, say in one sentence that you want a table at ${place}, with the day, the time and the number of people.

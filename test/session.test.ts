@@ -649,3 +649,18 @@ test("the wait for an answer starts when the question has finished playing, not 
   assert.equal(llm.seen.length, 2);
   session.finish("test over");
 });
+
+test("a voicemail that answers is hung up on, and the assistant is told nobody was there", async () => {
+  const t = setup(["@do dial clinic\n", "@caller They did not pick up.\n"]);
+  t.session.start(t.caller);
+  await t.session.idle();
+  assert.equal(t.business.hungUp, false);
+  t.session.businessVoicemail();
+  await t.session.idle();
+  assert.equal(t.business.hungUp, true);
+  assert.match(t.llm.seen[1]!.at(-1)!.content, /voicemail machine, not a person/);
+  assert.equal(t.caller.heard.at(-1), "They did not pick up.");
+  // Nothing more goes to the dead line.
+  assert.deepEqual(t.business.heard, []);
+  t.session.finish("test over");
+});
