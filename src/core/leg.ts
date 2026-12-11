@@ -13,6 +13,8 @@ export interface LegHandlers {
   onPreview?(text: string, lang?: string): void;
   /** The person talked over the agent; `heard` is what was spoken before that. */
   onInterrupt(heard: string): void;
+  /** The line reports that everything handed over so far has now been played to the person. */
+  onSpoken?(): void;
   /** The person pressed a key. */
   onDigit(digit: string): void;
   /** The call ended (hang-up or failure). */
@@ -30,7 +32,11 @@ export interface CallLeg {
   /** Press keys on the line, for phone menus. */
   sendDigits(digits: string): void;
   hangup(): void;
-  /** How long, by estimate, until the words already handed over have finished playing. Absent on a line with no audio. */
+  /**
+   * How long until the words already handed over have finished playing. An estimate, corrected by the
+   * line's own report where it gives one: never zero while it says it is still speaking, zero once it says it stopped.
+   * Absent on a line with no audio.
+   */
   pendingMs?(): number;
 }
 
@@ -51,4 +57,22 @@ export interface Dialer {
   dial(entry: DirectoryEntry, sessionId: string): Promise<void>;
   /** Stop a call that is still ringing. */
   cancel?(sessionId: string): void;
+}
+
+/**
+ * How long a line takes to say, by estimate. Measured on Twilio's Mandarin voice from five interruptions
+ * that report both the words played and the time: 255 ms a character and about 220 ms at each punctuation
+ * mark. The old figure counted no pauses and read a digit as fast as a letter, so a sentence carrying a
+ * phone number was thought to end three seconds before it did, and "are you still there?" came on its heels.
+ * Digits are an estimate (no measurement yet); they are spoken one at a time.
+ */
+export function speakingMs(text: string): number {
+  let ms = 0;
+  for (const c of text) {
+    if (/[\u3400-\u9fff]/.test(c)) ms += 255;
+    else if (/\d/.test(c)) ms += 330;
+    else if (/[，。？！、；：,.?!;:]/.test(c)) ms += 220;
+    else if (!/\s/.test(c)) ms += 65;
+  }
+  return ms;
 }

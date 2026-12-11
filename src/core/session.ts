@@ -1,5 +1,5 @@
 import { DirectiveParser, type Directive, type Party } from "./directives.ts";
-import type { CallLeg, Dialer, DirectoryEntry } from "./leg.ts";
+import { speakingMs, type CallLeg, type Dialer, type DirectoryEntry } from "./leg.ts";
 import type { ChatMessage, Llm } from "./llm.ts";
 
 export interface TranscriptEntry {
@@ -94,10 +94,7 @@ const GOODBYE = /bye|再見|拜拜|adiós|adios|hasta luego/i;
 const SEP = /[\s\p{P}]/u;
 
 /** Rough time to say a line aloud; only used to tell whether a line is still playing. */
-function sayMs(text: string): number {
-  const cjk = (text.match(/[\u3400-\u9fff]/g) ?? []).length;
-  return cjk * 240 + (text.length - cjk) * 65;
-}
+const sayMs = speakingMs;
 
 /** What is left of a line after the part that was heard, comparing letters only. */
 export function unheardRest(line: string, heard: string): string {
@@ -328,9 +325,13 @@ export class InterpreterSession {
         // Someone in the middle of a sentence has not gone quiet. Without this, a caller who started
         // talking as soon as the greeting ended was asked "are you still there?" mid-sentence.
         if (this.ended || this.running) return;
-        clearTimeout(this.silenceTimer);
+        this.stopSilence();
         // If nothing comes of it (a noise, not words), start counting the silence again.
         this.silenceTimer = setTimeout(() => this.watchSilence(), 3000);
+      },
+      onSpoken: () => {
+        // The wait for an answer counts from the moment the question has actually been heard.
+        if (!this.running && this.silenceFor === who) this.watchSilence(this.lastSpokenChars, true);
       },
       onInterrupt: (heard) => {
         this.log("system", `${who} interrupted`);
@@ -503,8 +504,16 @@ export class InterpreterSession {
    * A phone line that stays silent is a failure nobody reports. Once the agent has
    * finished speaking, wait for its words to play out plus `silenceMs`, then say so.
    */
-  private watchSilence(spokenChars = this.lastSpokenChars): void {
+  private stopSilence(): void {
     clearTimeout(this.silenceTimer);
+    this.silenceFor = undefined;
+  }
+  /** Whose answer the silence wait is for, while one is running. */
+  private silenceFor?: Party;
+
+  /** `spoken`: the line has just reported that our words finished playing, so the wait starts now. */
+  private watchSilence(spokenChars = this.lastSpokenChars, spoken = false): void {
+    this.stopSilence();
     const ms = this.opts.silenceMs;
     if (!ms || this.ended) return;
     const onBusiness = Boolean(this.legs.business || this.dialing);
@@ -516,9 +525,13 @@ export class InterpreterSession {
     // "Last spoken to" is not enough: a word of reassurance to the caller is not a question, and treating it
     // as one had the agent asking the caller "are you there?" while the business sat unanswered for minutes.
     const onCaller = !onBusiness || (Boolean(this.asked.caller) && !this.asked.business && Boolean(this.legs.caller) && !this.dialing);
-    const playback = onCaller ? (this.legs.caller?.pendingMs?.() ?? 0) : Math.min(25_000, spokenChars * 240);
+    const playback = spoken ? 0 : onCaller ? (this.legs.caller?.pendingMs?.() ?? 0) : Math.min(25_000, spokenChars * 240);
+    this.silenceFor = onCaller ? "caller" : "business";
     this.silenceTimer = setTimeout(() => {
+      this.silenceFor = undefined;
       if (this.running || this.ended) return;
+      // Still talking: nobody can have answered yet. The wait starts over when the line says it has finished.
+      if (onCaller && (this.legs.caller?.pendingMs?.() ?? 0) > 0) return this.watchSilence(spokenChars);
       this.nudges++;
       this.event(
         onBusiness && onCaller
@@ -530,7 +543,7 @@ export class InterpreterSession {
         undefined,
         false,
       );
-    }, (!onBusiness ? this.opts.callerSilenceMs ?? 5000 : onCaller ? (this.opts.callerSilenceMs ?? 5000) * 2 : ms) + playback);
+    }, (!onBusiness ? this.opts.callerSilenceMs ?? 8000 : onCaller ? (this.opts.callerSilenceMs ?? 8000) * 1.5 : ms) + playback);
   }
   private lastSpokenChars = 0;
 
@@ -542,7 +555,7 @@ export class InterpreterSession {
     this.stopped = false;
     this.lineState = {};
     this.turnAimedAt = new Set();
-    clearTimeout(this.silenceTimer);
+    this.stopSilence();
     const abort = new AbortController();
     this.abort = abort;
     let raw = "";
@@ -910,7 +923,7 @@ export class InterpreterSession {
     if (this.ended) return;
     this.ended = true;
     clearTimeout(this.timer);
-    clearTimeout(this.silenceTimer);
+    this.stopSilence();
     clearTimeout(this.interruptTimer);
     clearTimeout(this.keepAliveTimer);
     this.dropSpec();

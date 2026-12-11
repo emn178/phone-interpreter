@@ -55,6 +55,9 @@ export function relayTwiml(o: RelayTwimlOptions): string {
     partialPrompts: "true",
     ...(o.interruptSensitivity ? { interruptSensitivity: o.interruptSensitivity } : {}),
     ...(o.hints?.length ? { hints: o.hints.join(",") } : {}),
+    // Twilio reports when the agent starts and stops speaking ("speaker-events") and which words were
+    // played ("tokens-played"). RelayLeg starts the wait for an answer from the first; the second is logged.
+    ...(process.env.RELAY_EVENTS ? { events: process.env.RELAY_EVENTS } : {}),
   };
   const attrText = Object.entries(attrs)
     .map(([k, v]) => `${k}="${esc(v)}"`)

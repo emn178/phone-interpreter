@@ -366,7 +366,7 @@ test("a cut that lands on a line still being written is recorded with that line,
   session.start(caller);
   await session.idle();
   // Let the greeting finish playing, so the cut lands on the reply.
-  await new Promise((r) => setTimeout(r, 750));
+  await new Promise((r) => setTimeout(r, 1000));
   caller.handlers.onPrompt("ask about Monday", "en-US");
   await new Promise((r) => setTimeout(r, 10));
   // A noise: nothing of the reply was heard, and no words follow.
@@ -623,5 +623,29 @@ test("when only a noise cut the reply, it is said again and the record shows it 
   assert.match(shown, /said again in full for you: "For how many people\?"/);
   assert.match(shown, /\[caller, en-US\] A table on Friday/);
   assert.match(shown, /\[caller, en-US\] Four/);
+  session.finish("test over");
+});
+
+test("the wait for an answer starts when the question has finished playing, not when it was sent", async () => {
+  const llm = new ScriptedLlm(["@caller Shall I call them now?\n", "@caller Are you there?\n"]);
+  const caller = new FakeLeg("caller");
+  const session = new InterpreterSession({
+    id: "spoken", llm, system: "sys", directory, dialer: { async dial() {} },
+    silenceMs: 1000, callerSilenceMs: 60,
+  });
+  // The line is still playing the question for longer than was guessed.
+  caller.pending = 30;
+  session.start(caller);
+  await session.idle();
+  caller.pending = 1000;
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(llm.seen.length, 1, "asked again while the question was still playing");
+  caller.pending = 0;
+  caller.handlers.onSpoken?.();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(llm.seen.length, 1, "asked again 30 ms after the question ended");
+  await new Promise((r) => setTimeout(r, 60));
+  await session.idle();
+  assert.equal(llm.seen.length, 2);
   session.finish("test over");
 });

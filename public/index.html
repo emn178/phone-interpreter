@@ -70,6 +70,10 @@
   .dial { font-size: clamp(1.6rem, 5vw, 2.3rem); font-weight: 700; letter-spacing: .01em; margin: 0 0 .7rem; }
   .dial a { color: var(--fg); text-decoration-color: var(--accent); text-underline-offset: .2em; }
   ul.plain { padding-left: 1.2rem; margin: 0 0 1rem; }
+  .place { border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 10px; background: var(--tint); padding: .9rem 1.1rem; margin: 0 0 1.2rem; }
+  .place p { margin: 0 0 .6rem; }
+  .place ul.plain { margin-bottom: .6rem; }
+  .place p:last-child { margin-bottom: 0; }
   body.on-call .stage.choice { opacity: .5; pointer-events: none; }
   hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0 1.2rem; }
 
@@ -199,6 +203,16 @@
       </p>
       <p id="gate-status" role="status" aria-live="polite"></p>
     </form>
+    <div class="place" id="place-box" hidden>
+      <p><strong>The assistant can phone one place: Sunshine Kitchen (陽光餐廳).</strong> It is a made-up Taiwanese restaurant, and an AI host answers its phone in the language you pick for it. Ask for anywhere else and the assistant will tell you it cannot call there.</p>
+      <ul class="plain">
+        <li>Open every day from 5 pm to 10 pm.</li>
+        <li>Saturday at 7 pm is full; 6 pm and 8:30 pm are free. Every other evening has tables at any time.</li>
+        <li>To book, it asks for a name, the day and time, how many people, and a phone number.</li>
+        <li>No deposit. Tables are held for ten minutes. There are vegetarian dishes.</li>
+      </ul>
+      <p class="muted">Ask for Saturday at seven to hear the assistant come back to you with the choice.</p>
+    </div>
     <div id="web-panel">
       <p class="pick">
         <label>I'll speak
@@ -232,6 +246,7 @@
       <ul class="plain muted">
         <li>Say what you need in English or Spanish. The assistant works out which.</li>
         <li>Try: “I'd like a table for four at Sunshine Kitchen this Saturday at seven.”</li>
+        <li>By phone the restaurant answers in Mandarin.</li>
         <li>The transcript and translation appear only for calls made in this browser.</li>
       </ul>
     </div>
@@ -311,6 +326,8 @@
     $("go-title").textContent = locked ? "Enter the access code" : byPhone ? "Call this number" : hosting ? "Choose the languages and open your line" : "Choose the languages and start";
     $("other-label").textContent = hosting ? "The customer speaks" : "The restaurant speaks";
     $("brief-box").hidden = !hosting;
+    // The visitor playing the restaurant runs their own place; this box describes the one the assistant rings.
+    $("place-box").hidden = hosting || locked;
     $("hint").textContent = hosting
       ? "Try: say that time is full, ask for a deposit, or ask about allergies, and see what comes back."
       : "Try: “I'd like a table for four at Sunshine Kitchen this Saturday at seven.”";

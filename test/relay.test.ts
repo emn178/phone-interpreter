@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { WebSocket } from "ws";
-import { RelayLeg } from "../src/twilio/relayLeg.ts";
+import { RelayLeg, speakingMs } from "../src/twilio/relayLeg.ts";
 import { relayTwiml } from "../src/twilio/twiml.ts";
 
 class FakeSocket extends EventEmitter {
@@ -245,4 +245,29 @@ test("speech still held is dropped, and reported as unheard, when the person goe
   assert.deepEqual(events, ["prompt:所以你是要星期五:zh-TW", "interrupt:"]);
   l.receive({ type: "prompt", voicePrompt: "所以你是要星期五 姓陳嗎", lang: "zh-TW", last: true });
   assert.equal(ws.sent.length, 0);
+});
+
+test("a sentence with a phone number is expected to take as long as it does", () => {
+  // Thirteen seconds on the real line; the old estimate said under ten.
+  const ms = speakingMs("好的。我會幫您訂這個週六中午十二點，兩位，姓陳，聯絡電話是 0 9 8 7  6 5 4  3 2 1 。要我現在打過去嗎？");
+  assert.ok(ms > 12_000 && ms < 14_500, String(ms));
+  // Measured: these ten characters took 2550 ms.
+  assert.ok(Math.abs(speakingMs("請問要我現在打過去訂") - 2550) < 100);
+});
+
+test("the line's own report of when speech stops replaces the estimate", () => {
+  const ws = new FakeSocket();
+  const l = new RelayLeg("caller", ws as unknown as WebSocket);
+  let spoken = 0;
+  l.attach({ onPrompt() {}, onInterrupt() {}, onDigit() {}, onClosed() {}, onSpoken: () => spoken++ });
+  l.say("好。");
+  l.endUtterance();
+  l.receive({ type: "info", name: "agentSpeaking", value: "on" });
+  // Still speaking, whatever the estimate says.
+  (l as any).playingUntil = 0;
+  assert.ok(l.pendingMs() >= 1000);
+  (l as any).playingUntil = Date.now() + 9000;
+  l.receive({ type: "info", name: "agentSpeaking", value: "off" });
+  assert.equal(l.pendingMs(), 0);
+  assert.equal(spoken, 1);
 });

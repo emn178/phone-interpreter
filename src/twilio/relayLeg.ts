@@ -1,7 +1,7 @@
 import { appendFile } from "node:fs";
 import type { WebSocket } from "ws";
 import type { Party } from "../core/directives.ts";
-import type { CallLeg, LegHandlers } from "../core/leg.ts";
+import { speakingMs, type CallLeg, type LegHandlers } from "../core/leg.ts";
 
 /** Messages Twilio ConversationRelay sends us. Only the fields we use. */
 export type RelayInbound =
@@ -10,13 +10,10 @@ export type RelayInbound =
   | { type: "interrupt"; utteranceUntilInterrupt: string; durationUntilInterruptMs: number }
   | { type: "dtmf"; digit: string }
   | { type: "error"; description: string }
-  | { type: "info"; name: string };
+  | { type: "info"; name: string; value?: unknown };
 
 /** Rough time to say a piece of text aloud: Chinese is counted per character, other text per letter. */
-export function speakingMs(text: string): number {
-  const cjk = (text.match(/[\u3400-\u9fff]/g) ?? []).length;
-  return cjk * 240 + (text.length - cjk) * 65;
-}
+export { speakingMs };
 
 const DANGLING_WORD = new Set(
   ("and or but so because the a an to at for with of in on my is its it's i'm um uh like about around maybe then if that we i would want " +
@@ -94,6 +91,8 @@ export class RelayLeg implements CallLeg {
   private seenLangs = new Set<string>();
   /** When the words already sent will have finished playing, by estimate. */
   private playingUntil = 0;
+  /** Twilio says our speech is playing right now. Stays false on a line that sends no such reports. */
+  private agentOn = false;
 
   /**
    * @param languages the language codes this line was set up with. Twilio rejects any
@@ -185,6 +184,15 @@ export class RelayLeg implements CallLeg {
         this.held = undefined;
         this.first = true;
         this.handlers?.onInterrupt(msg.utteranceUntilInterrupt);
+        return;
+      case "info":
+        // Twilio's own word on when our speech starts and stops (events="speaker-events").
+        // The estimate was three seconds short on a sentence with a phone number in it.
+        if (msg.name !== "agentSpeaking") return;
+        this.agentOn = msg.value === "on";
+        if (this.agentOn || this.outbox.length) return;
+        this.playingUntil = Date.now();
+        this.handlers?.onSpoken?.();
         return;
       case "dtmf":
         this.handlers?.onDigit(msg.digit);
@@ -292,7 +300,8 @@ export class RelayLeg implements CallLeg {
   }
 
   pendingMs(): number {
-    return Math.max(0, this.playingUntil - Date.now());
+    const left = Math.max(0, this.playingUntil - Date.now());
+    return this.agentOn ? Math.max(left, 1000) : left;
   }
 
   hangup() {
