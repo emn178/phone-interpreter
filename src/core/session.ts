@@ -590,6 +590,8 @@ export class InterpreterSession {
     }
     parser.end();
     this.writing = false;
+    // What the model was given and what it wrote, beside the raw phone messages (see RelayLeg).
+    if (process.env.RELAY_DEBUG === "true") console.log(`MODEL ${Date.now()} ${JSON.stringify({ given: this.history.at(-1)?.content, wrote: raw })}`);
     for (const f of this.fixes.splice(0)) raw = keepHeard(raw, f.who, f.full, f.kept) ?? raw;
     if (raw.trim()) {
       this.history.push({ role: "assistant", content: raw.trim() });

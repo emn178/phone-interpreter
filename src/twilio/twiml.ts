@@ -23,6 +23,8 @@ export interface RelayTwimlOptions {
   hints?: string[];
   /** Overrides the voice for a single-language line. */
   voice?: string;
+  /** Ask Twilio to report when the agent starts and stops speaking on this line (see RELAY_EVENTS). */
+  reports?: boolean;
 }
 
 /**
@@ -57,7 +59,10 @@ export function relayTwiml(o: RelayTwimlOptions): string {
     ...(o.hints?.length ? { hints: o.hints.join(",") } : {}),
     // Twilio reports when the agent starts and stops speaking ("speaker-events") and which words were
     // played ("tokens-played"). RelayLeg starts the wait for an answer from the first; the second is logged.
-    ...(process.env.RELAY_EVENTS ? { events: process.env.RELAY_EVENTS } : {}),
+    // Only on the caller's line, where that wait is counted. On 2026-12-15 three of eight Mandarin
+    // restaurant-side lines with reports on delivered what they heard 20 to 30 seconds late, or lost a
+    // sentence; none of three without them did. Too few calls to be sure, but those lines gain little from it.
+    ...(o.reports && process.env.RELAY_EVENTS ? { events: process.env.RELAY_EVENTS } : {}),
   };
   const attrText = Object.entries(attrs)
     .map(([k, v]) => `${k}="${esc(v)}"`)

@@ -149,6 +149,7 @@ const callerRelay = (params: Record<string, string>, language?: string) =>
         params,
         transcriptionLanguage: process.env.CALLER_TRANSCRIPTION_LANGUAGE ?? "multi",
         ttsLanguages: callerLanguages,
+        reports: true,
       });
 
 /** Test aid: keep audio of both lines in the Twilio console. Off unless RECORD_CALLS=true. */
@@ -223,6 +224,7 @@ const fixedRelay = (path: string, language: string, params: Record<string, strin
     params,
     transcriptionLanguage: language,
     ttsLanguages: [language],
+    reports: params.role === "caller",
     dtmf,
     voice,
     // Names the recogniser would otherwise mishear.
